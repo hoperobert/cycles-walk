@@ -1,0 +1,416 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+<title>CYCLES WALK TURBO — Extreme-Optimized Blender 5.3.1 Path Tracer</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23111318'/%3E%3Ccircle cx='16' cy='16' r='8' fill='none' stroke='%2350fa7b' stroke-width='2.5'/%3E%3C/svg%3E" />
+<style>
+  :root {
+    --bg: #070809;
+    --panel: rgba(11, 12, 15, 0.80);
+    --border: rgba(255, 255, 255, 0.13);
+    --text: #e8ecf2;
+    --muted: #8b95a5;
+    --accent: #50fa7b;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden;
+    overscroll-behavior: none;
+    background: var(--bg); color: var(--text);
+    font-family: 'Inter', 'Segoe UI', system-ui, -apple-system, sans-serif;
+    user-select: none; -webkit-user-select: none;
+  }
+  #viewport {
+    position: fixed; inset: 0;
+    width: 100vw; height: 100vh;
+    display: block; cursor: crosshair;
+    touch-action: none;
+  }
+  .glass {
+    background: var(--panel);
+    backdrop-filter: blur(14px) saturate(1.1);
+    -webkit-backdrop-filter: blur(14px) saturate(1.1);
+    border: 1px solid var(--border);
+  }
+  #hud-top-left {
+    position: fixed; top: max(14px, env(safe-area-inset-top)); left: max(14px, env(safe-area-inset-left));
+    padding: 10px 14px; border-radius: 8px;
+    font-family: 'JetBrains Mono', 'Cascadia Mono', 'Consolas', monospace;
+    font-size: 11px; line-height: 1.5;
+    letter-spacing: 0.03em;
+    pointer-events: none;
+    transition: opacity 0.2s ease;
+    max-width: min(560px, calc(100vw - 28px));
+  }
+  #hud-top-left .title {
+    font-size: 11px; font-weight: 600; color: #fff;
+    letter-spacing: 0.12em; margin-bottom: 3px;
+    display: flex; align-items: center; gap: 8px;
+  }
+  #hud-top-left .dot {
+    width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0;
+    background: var(--accent); box-shadow: 0 0 8px var(--accent);
+  }
+  #hud-top-left .row { color: var(--text); opacity: 0.92; }
+  #hud-top-left .dim { color: var(--muted); font-size: 10px; }
+
+  #hud-bottom {
+    position: fixed; bottom: max(16px, env(safe-area-inset-bottom)); left: 50%; transform: translateX(-50%);
+    padding: 8px 16px; border-radius: 999px;
+    font-size: 11px; letter-spacing: 0.05em; color: var(--muted);
+    display: flex; align-items: center; gap: 14px;
+    transition: opacity 0.2s ease;
+    white-space: nowrap;
+  }
+  #hud-bottom kbd {
+    background: rgba(255,255,255,0.09); border: 1px solid rgba(255,255,255,0.14);
+    border-radius: 4px; padding: 1px 5px; font-family: inherit;
+    font-size: 10px; color: #fff;
+  }
+
+  #mobile-joy-base {
+    display: none;
+    position: fixed;
+    left: max(22px, env(safe-area-inset-left));
+    bottom: max(26px, env(safe-area-inset-bottom));
+    width: 122px; height: 122px; border-radius: 50%;
+    background: rgba(14, 16, 20, 0.56);
+    border: 1.5px solid rgba(255, 255, 255, 0.22);
+    touch-action: none;
+    z-index: 20;
+  }
+  #mobile-joy-knob {
+    position: absolute; left: 50%; top: 50%;
+    width: 48px; height: 48px; border-radius: 50%;
+    transform: translate(-50%, -50%);
+    background: rgba(235, 242, 255, 0.34);
+    border: 1.5px solid rgba(255, 255, 255, 0.65);
+    box-shadow: 0 2px 12px rgba(0,0,0,0.45);
+    pointer-events: none;
+  }
+  #mobile-bar {
+    display: none;
+    position: fixed;
+    right: max(16px, env(safe-area-inset-right));
+    bottom: max(24px, env(safe-area-inset-bottom));
+    flex-direction: column; align-items: flex-end; gap: 8px;
+    z-index: 20;
+    transition: opacity 0.2s ease;
+  }
+  .m-row { display: flex; gap: 6px; }
+  .m-btn {
+    background: rgba(11, 13, 17, 0.84);
+    border: 1px solid rgba(255, 255, 255, 0.2);
+    color: #eef2f7; font-size: 11px; font-weight: 500;
+    letter-spacing: 0.04em;
+    padding: 8px 11px; border-radius: 999px;
+    cursor: pointer; touch-action: manipulation;
+  }
+  .m-btn.active {
+    background: rgba(80, 250, 123, 0.22);
+    border-color: rgba(80, 250, 123, 0.65);
+    color: #fff;
+  }
+  #btn-show-ui {
+    display: none;
+    position: fixed; top: max(14px, env(safe-area-inset-top)); right: max(14px, env(safe-area-inset-right));
+    z-index: 25;
+  }
+
+  body.touch-device #hud-bottom { display: none; }
+  body.touch-device #mobile-joy-base { display: block; }
+  body.touch-device #mobile-bar { display: flex; }
+  body.touch-device .glass {
+    backdrop-filter: none; -webkit-backdrop-filter: none;
+    background: rgba(11, 13, 17, 0.86);
+  }
+  body.touch-device #panel-right { background: rgba(11, 13, 17, 0.96); }
+
+  @media (max-width: 720px) {
+    #hud-top-left { font-size: 9.5px; padding: 8px 11px; }
+    #hud-top-left .dim { font-size: 9px; }
+    #hud-bottom { display: none; }
+    #mobile-joy-base { display: block; }
+    #mobile-bar { display: flex; }
+  }
+
+  #panel-right {
+    position: fixed;
+    top: max(14px, env(safe-area-inset-top));
+    right: max(14px, env(safe-area-inset-right));
+    bottom: max(14px, env(safe-area-inset-bottom));
+    width: min(290px, calc(100vw - 28px));
+    border-radius: 10px;
+    padding: 14px 16px; overflow-y: auto;
+    display: flex; flex-direction: column; gap: 13px;
+    z-index: 30;
+    transition: transform 0.24s cubic-bezier(.2,.8,.2,1), opacity 0.2s ease;
+  }
+  #panel-right.collapsed { transform: translateX(340px); opacity: 0; pointer-events: none; }
+  .panel-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 2px; }
+  .panel-header span { font-size: 11px; font-weight: 600; letter-spacing: 0.14em; color: var(--accent); }
+  #btn-close-panel {
+    background: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.16);
+    color: #fff; border-radius: 6px; width: 26px; height: 26px; font-size: 14px; line-height: 1; cursor: pointer;
+  }
+  .sec-title {
+    font-size: 10px; font-weight: 600; letter-spacing: 0.14em;
+    text-transform: uppercase; color: var(--muted);
+    border-bottom: 1px solid var(--border); padding-bottom: 5px; margin-bottom: 8px;
+  }
+  .ctrl { display: flex; flex-direction: column; gap: 4px; margin-bottom: 8px; font-size: 11.5px; }
+  .ctrl-head { display: flex; justify-content: space-between; align-items: center; color: var(--text); }
+  .ctrl-val { font-family: 'Consolas', monospace; font-size: 11px; color: #b8c4d4; }
+  input[type="range"] {
+    width: 100%; accent-color: var(--accent); height: 6px; cursor: pointer;
+    background: rgba(255,255,255,0.12); border-radius: 3px;
+  }
+  select, button.ui-btn, a.ui-link {
+    width: 100%; background: rgba(255,255,255,0.06);
+    border: 1px solid rgba(255,255,255,0.14); color: var(--text);
+    border-radius: 6px; padding: 7px 8px; font-size: 11.5px;
+    cursor: pointer; outline: none; transition: background 0.15s;
+    text-decoration: none; display: block; text-align: center;
+  }
+  select:hover, button.ui-btn:hover, a.ui-link:hover { background: rgba(255,255,255,0.12); }
+  select option { background: #14161b; color: #e8ecf2; }
+  .btn-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  .btn-grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; }
+  .btn-grid-4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px; }
+  .toggle-btn {
+    padding: 7px 6px; font-size: 10.5px; border-radius: 5px;
+    border: 1px solid rgba(255,255,255,0.13);
+    background: rgba(255,255,255,0.04); color: var(--muted);
+    cursor: pointer; text-align: center; transition: all 0.15s;
+  }
+  .toggle-btn.active {
+    background: rgba(80, 250, 123, 0.18); color: #fff;
+    border-color: rgba(80, 250, 123, 0.55);
+  }
+  #reticle {
+    position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%);
+    width: 4px; height: 4px; border-radius: 50%;
+    background: rgba(255, 255, 255, 0.55); pointer-events: none;
+    opacity: 0; transition: opacity 0.15s;
+  }
+  #reticle.visible { opacity: 1; }
+  #toast {
+    position: fixed; top: max(20px, env(safe-area-inset-top)); left: 50%; transform: translateX(-50%);
+    padding: 7px 16px; border-radius: 999px; font-size: 11.5px;
+    letter-spacing: 0.08em; color: #fff; opacity: 0; pointer-events: none;
+    transition: opacity 0.25s ease; z-index: 40;
+  }
+  #toast.show { opacity: 1; }
+  #loading {
+    position: fixed; inset: 0; background: #070809;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 12px; z-index: 99; transition: opacity 0.4s ease;
+    padding: 24px; text-align: center;
+  }
+  #loading.hidden { opacity: 0; pointer-events: none; }
+  #loading h1 { font-size: 15px; letter-spacing: 0.28em; font-weight: 500; color: var(--accent); }
+  #loading p { font-size: 12px; color: var(--muted); font-family: monospace; }
+  .hidden-hud { opacity: 0 !important; pointer-events: none !important; }
+</style>
+</head>
+<body>
+  <canvas id="viewport"></canvas>
+  <div id="reticle"></div>
+
+  <div id="loading">
+    <h1>CYCLES WALK TURBO</h1>
+    <p id="load-status">Initializing RIS + Packed f16 + Separable Denoiser...</p>
+  </div>
+
+  <div id="hud-top-left" class="glass">
+    <div class="title"><span class="dot"></span><span id="hud-title">CYCLES TURBO — BRUTALIST ATRIUM</span></div>
+    <div class="row" id="hud-stats">SPP: 0 | FPS: 0 | BOUNCES: 8 | DENOISE: ON</div>
+    <div class="row" id="hud-cm">VIEW: AgX — Punchy | EXP: +0.15 EV</div>
+    <div class="dim" id="hud-cam">LENS: 24mm | DOF: OFF | SUN: 58°E / 215°A</div>
+    <div class="dim" id="hud-gpu">TURBO RIS + F16 GBUF · WEBGPU</div>
+  </div>
+
+  <div id="toast" class="glass"></div>
+
+  <div id="hud-bottom" class="glass">
+    <span><kbd>Click</kbd> Look</span>
+    <span><kbd>WASD</kbd> Walk</span>
+    <span><kbd>[ ]</kbd> Worlds</span>
+    <span><kbd>F1-F4</kbd> Views</span>
+    <span><kbd>Tab</kbd> Turbo Panel</span>
+    <span><kbd>H</kbd> Hide UI</span>
+    <span><kbd>F12</kbd> Save PNG</span>
+  </div>
+
+  <div id="mobile-joy-base">
+    <div id="mobile-joy-knob"></div>
+  </div>
+  <div id="mobile-bar">
+    <div class="m-row">
+      <button class="m-btn active" data-lvl="0">Atrium</button>
+      <button class="m-btn" data-lvl="1">Backrooms</button>
+      <button class="m-btn" data-lvl="2">Pools</button>
+    </div>
+    <div class="m-row">
+      <button class="m-btn" data-lvl="3">Palazzo</button>
+      <button class="m-btn" data-lvl="4">Gothic</button>
+      <button class="m-btn" id="m-btn-view">View ↻</button>
+    </div>
+    <div class="m-row">
+      <button class="m-btn" id="m-btn-panel">Turbo</button>
+      <button class="m-btn" id="m-btn-hide">Hide</button>
+    </div>
+  </div>
+  <button class="m-btn" id="btn-show-ui">UI</button>
+
+  <aside id="panel-right" class="glass collapsed">
+    <div class="panel-header">
+      <span>CYCLES TURBO ENGINE</span>
+      <button id="btn-close-panel" title="Close">×</button>
+    </div>
+
+    <div>
+      <div class="sec-title">Liminal Worlds ([ / ])</div>
+      <div class="btn-grid">
+        <button class="toggle-btn active" data-lvl="0">1 · Brutalist Atrium</button>
+        <button class="toggle-btn" data-lvl="1">2 · Backrooms L0 ∞</button>
+        <button class="toggle-btn" data-lvl="2">3 · Poolrooms ∞</button>
+        <button class="toggle-btn" data-lvl="3">4 · Surreal Palazzo ∞</button>
+      </div>
+      <div class="ctrl" style="margin-top:6px;margin-bottom:0">
+        <button class="toggle-btn" data-lvl="4">5 · Gothic Crypt ∞ (Dark Fantasy)</button>
+      </div>
+    </div>
+
+    <div>
+      <div class="sec-title">Viewpoints (F1–F4)</div>
+      <div class="btn-grid">
+        <button class="ui-btn" data-bm="0" id="bm-0">F1 · Atrium</button>
+        <button class="ui-btn" data-bm="1" id="bm-1">F2 · Courtyard</button>
+        <button class="ui-btn" data-bm="2" id="bm-2">F3 · Mezzanine</button>
+        <button class="ui-btn" data-bm="3" id="bm-3">F4 · Optical BSDF</button>
+      </div>
+    </div>
+
+    <div>
+      <div class="sec-title">Turbo Performance &amp; Sampling</div>
+      <div class="ctrl">
+        <div class="ctrl-head"><span>Quality Preset</span></div>
+        <div class="btn-grid-3">
+          <button class="toggle-btn" data-preset="fast">Ultra-Fast</button>
+          <button class="toggle-btn" data-preset="balanced">Balanced</button>
+          <button class="toggle-btn" data-preset="high">Crisp</button>
+        </div>
+      </div>
+      <div class="ctrl">
+        <div class="ctrl-head"><span>Max Bounces</span><span class="ctrl-val" id="val-bounces">6</span></div>
+        <input type="range" id="rng-bounces" min="2" max="16" step="1" value="6" />
+      </div>
+      <div class="ctrl">
+        <div class="ctrl-head"><span>Viewport Max SPP</span><span class="ctrl-val" id="val-maxspp">128</span></div>
+        <input type="range" id="rng-maxspp" min="16" max="512" step="16" value="128" />
+      </div>
+      <div class="ctrl">
+        <div class="ctrl-head"><span>Render Scale</span><span class="ctrl-val" id="val-scale">80%</span></div>
+        <input type="range" id="rng-scale" min="0.3" max="1.0" step="0.05" value="0.80" />
+      </div>
+      <div class="ctrl">
+        <div class="ctrl-head"><span>Noise Threshold (Adaptive)</span><span class="ctrl-val" id="val-adapt">0.020</span></div>
+        <input type="range" id="rng-adapt" min="0" max="0.06" step="0.005" value="0.020" />
+      </div>
+      <div class="ctrl">
+        <div class="ctrl-head"><span>Filter Glossy</span><span class="ctrl-val" id="val-fglossy">0.45</span></div>
+        <input type="range" id="rng-fglossy" min="0" max="1.0" step="0.05" value="0.45" />
+      </div>
+      <div class="btn-grid">
+        <button class="toggle-btn active" id="btn-denoise">2-Pass Denoise: ON</button>
+        <button class="toggle-btn active" id="btn-auto-fps">Auto 60 FPS: ON</button>
+      </div>
+      <div class="ctrl" style="margin-top:6px;margin-bottom:0">
+        <button class="toggle-btn" id="btn-monoliths">BSDF Study [V]: OFF</button>
+      </div>
+    </div>
+
+    <div>
+      <div class="sec-title">Color Management (OCIO 1:1)</div>
+      <div class="ctrl">
+        <div class="ctrl-head"><span>View Transform</span></div>
+        <select id="sel-view">
+          <option value="0" selected>AgX (Blender 5.3.1 LUT)</option>
+          <option value="1">Khronos PBR Neutral (LUT)</option>
+          <option value="2">Filmic</option>
+          <option value="3">Standard</option>
+          <option value="4">AgX False Color (Heatmap)</option>
+        </select>
+      </div>
+      <div class="ctrl">
+        <div class="ctrl-head"><span>AgX Look</span></div>
+        <select id="sel-look">
+          <option value="0">Base Contrast</option>
+          <option value="1" selected>Punchy</option>
+          <option value="2">Medium High Contrast</option>
+          <option value="3">High Contrast</option>
+          <option value="4">Low Contrast</option>
+        </select>
+      </div>
+      <div class="ctrl">
+        <div class="ctrl-head"><span>Exposure</span><span class="ctrl-val" id="val-exp">+0.15 EV</span></div>
+        <input type="range" id="rng-exp" min="-2.5" max="2.5" step="0.05" value="0.15" />
+      </div>
+      <div class="ctrl">
+        <div class="ctrl-head"><span>Fog Glow Bloom</span><span class="ctrl-val" id="val-bloom">0.045</span></div>
+        <input type="range" id="rng-bloom" min="0" max="0.25" step="0.005" value="0.045" />
+      </div>
+    </div>
+
+    <div>
+      <div class="sec-title">Nishita Sky &amp; Lights</div>
+      <div class="ctrl">
+        <div class="ctrl-head"><span>Sun Elevation</span><span class="ctrl-val" id="val-el">58°</span></div>
+        <input type="range" id="rng-el" min="8" max="85" step="1" value="58" />
+      </div>
+      <div class="ctrl">
+        <div class="ctrl-head"><span>Sun Azimuth</span><span class="ctrl-val" id="val-az">215°</span></div>
+        <input type="range" id="rng-az" min="0" max="360" step="1" value="215" />
+      </div>
+      <div class="ctrl">
+        <div class="ctrl-head"><span>Sun Angular Size</span><span class="ctrl-val" id="val-sang">4.5°</span></div>
+        <input type="range" id="rng-sang" min="0.5" max="15" step="0.5" value="4.5" />
+      </div>
+      <div class="btn-grid-4">
+        <button class="toggle-btn active" data-lbit="1">1 Sky</button>
+        <button class="toggle-btn active" data-lbit="2">2 LEDs</button>
+        <button class="toggle-btn active" data-lbit="4">3 Cove</button>
+        <button class="toggle-btn" data-lbit="8">4 Spots</button>
+      </div>
+    </div>
+
+    <div>
+      <div class="sec-title">Physical Camera</div>
+      <div class="ctrl">
+        <div class="ctrl-head"><span>Focal Length</span><span class="ctrl-val" id="val-focal">24 mm</span></div>
+        <input type="range" id="rng-focal" min="16" max="85" step="1" value="24" />
+      </div>
+      <div class="ctrl">
+        <div class="ctrl-head"><span>Aperture (DOF)</span><span class="ctrl-val" id="val-fstop">OFF</span></div>
+        <input type="range" id="rng-fstop" min="0" max="11" step="0.2" value="0" />
+      </div>
+      <div class="ctrl">
+        <div class="ctrl-head"><span>Focus Distance</span><span class="ctrl-val" id="val-focus">4.5 m</span></div>
+        <input type="range" id="rng-focus" min="1.2" max="14" step="0.1" value="4.5" />
+      </div>
+      <div class="btn-grid">
+        <button class="toggle-btn" id="btn-fly">Fly Mode [F]: OFF</button>
+        <button class="ui-btn" id="btn-png">Save PNG [F12]</button>
+      </div>
+      <div class="ctrl" style="margin-top:8px;margin-bottom:0">
+        <a class="ui-link" href="../web/">Open Stock Cycles Version ↗</a>
+      </div>
+    </div>
+  </aside>
+
+  <script type="module" src="./app_turbo.js"></script>
+</body>
+</html>

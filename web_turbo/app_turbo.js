@@ -1,0 +1,942 @@
+// CYCLES WALK TURBO — Extreme-Optimized WebGPU Host
+// Uses the untouched compiled Rust WASM core (../web/cycles_walk_core.wasm) & Blender 5.3.1 OCIO LUTs,
+// paired with RIS indirect sampling, packed f16/u8 G-Buffer & HDR buffers, 2-pass separable denoiser,
+// 4-tap Fog Glow bloom, and an Auto-60fps interactive frame-time governor!
+
+const VIEW_NAMES = [
+  'AgX (Blender 5.3)',
+  'Khronos PBR Neutral',
+  'Filmic',
+  'Standard',
+  'AgX False Color',
+];
+const LOOK_NAMES = [
+  'Base Contrast',
+  'Punchy',
+  'Medium High Contrast',
+  'High Contrast',
+  'Low Contrast',
+];
+
+const LEVEL_META = [
+  {
+    name: 'BRUTALIST ATRIUM',
+    toast: 'World 1 · Brutalist Atrium & Tadao Ando Courtyard',
+    views: ['F1 · Atrium', 'F2 · Courtyard', 'F3 · Mezzanine', 'F4 · Optical BSDF'],
+    focals: [24, 24, 28, 20],
+    sunEl: 58, sunAz: 215, sunStrength: 7.5, skyStrength: 1.35,
+  },
+  {
+    name: 'BACKROOMS LEVEL 0 ∞',
+    toast: 'World 2 · Backrooms Level 0 (Infinite Yellow Maze)',
+    views: ['F1 · Yellow Hall', 'F2 · Office Corridor', 'F3 · Dark Alcove', 'F4 · Low Carpet'],
+    focals: [22, 24, 22, 20],
+    sunEl: 45, sunAz: 200, sunStrength: 0.0, skyStrength: 0.0,
+  },
+  {
+    name: 'DREAMCORE POOLROOMS ∞',
+    toast: 'World 3 · Dreamcore Poolrooms (Infinite Water Tunnel)',
+    views: ['F1 · Ceramic Atrium', 'F2 · Infinite Arches', 'F3 · Ceiling Stairs', 'F4 · Wading View'],
+    focals: [22, 24, 20, 22],
+    sunEl: 64, sunAz: 195, sunStrength: 7.5, skyStrength: 1.45,
+  },
+  {
+    name: 'SURREAL PALAZZO ∞',
+    toast: 'World 4 · Surreal Palazzo (Step Through Freestanding Arch)',
+    views: ['F1 · Checkered Plaza', 'F2 · Cobalt Colonnade', 'F3 · Escher Balcony', 'F4 · Terracotta Arcade'],
+    focals: [22, 22, 22, 24],
+    sunEl: 24, sunAz: 235, sunStrength: 8.5, skyStrength: 1.25,
+  },
+  {
+    name: 'GOTHIC CRYPT ∞',
+    toast: 'World 5 · Gothic Cloister & Endless Crypt (Dark Fantasy)',
+    views: ['F1 · Moonlit Cloister', 'F2 · Endless Crypt ∞', 'F3 · Ruined Overlook', 'F4 · Stone Arcade'],
+    focals: [22, 22, 22, 24],
+    sunEl: 11, sunAz: 210, sunStrength: 0.45, skyStrength: 0.22,
+  },
+];
+
+const $ = (id) => document.getElementById(id);
+const setStatus = (msg) => { const el = $('load-status'); if (el) el.textContent = msg; };
+
+let toastTimer = null;
+function showToast(msg) {
+  const el = $('toast');
+  if (!el) return;
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('show'), 2200);
+}
+
+async function loadText(url) {
+  const r = await fetch(url);
+  if (!r.ok) throw new Error(`Failed loading ${url}: ${r.status}`);
+  return await r.text();
+}
+
+async function main() {
+  const params = new URLSearchParams(window.location.search);
+  const initLevel = params.has('level') ? Math.max(0, Math.min(4, parseInt(params.get('level'), 10) || 0)) : 0;
+  const initView = params.has('view') ? parseInt(params.get('view'), 10) : 0;
+  const initMonoliths = params.get('monoliths') === '1';
+  const hideHud = params.get('hud') === '0';
+  const fixedScale = params.has('scale') ? parseFloat(params.get('scale')) : null;
+  const targetSpp = params.has('spp') ? parseInt(params.get('spp'), 10) : 0;
+  const initViewTransform = params.has('vt') ? parseInt(params.get('vt'), 10) : 0;
+
+  if (!navigator.gpu) {
+    setStatus('WebGPU not supported in this browser.');
+    return;
+  }
+
+  const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+  if (!adapter) {
+    setStatus('No WebGPU GPU adapter found.');
+    return;
+  }
+  const adapterInfo = adapter.info || {};
+  const gpuLabel = adapterInfo.description || adapterInfo.architecture || adapterInfo.vendor || 'WebGPU GPU';
+  const device = await adapter.requestDevice();
+
+  // 1. Load untouched Rust WASM core from ../web/cycles_walk_core.wasm
+  setStatus('Loading Rust WASM core...');
+  const wasmResp = await fetch('../web/cycles_walk_core.wasm');
+  const wasmBytes = await wasmResp.arrayBuffer();
+  const { instance } = await WebAssembly.instantiate(wasmBytes, {});
+  const wasm = instance.exports;
+  const mem = () => new Uint8Array(wasm.memory.buffer);
+
+  const t0 = performance.now();
+  wasm.engine_init();
+  if (initLevel !== 0) wasm.load_level(initLevel);
+  wasm.apply_bookmark(initView);
+  let triCount = wasm.tri_count();
+  let bvhCount = wasm.bvh_count();
+  console.log(`[TURBO] Rust WASM SAH BVH (L${initLevel}): ${triCount} tris -> ${bvhCount} nodes in ${(performance.now() - t0).toFixed(1)}ms`);
+
+  function uploadWasmBuffer(ptr, byteLen, usage, label) {
+    const aligned = (byteLen + 3) & ~3;
+    const buf = device.createBuffer({ label, size: Math.max(aligned, 128), usage: usage | GPUBufferUsage.COPY_DST });
+    if (byteLen > 0) device.queue.writeBuffer(buf, 0, mem(), ptr, byteLen);
+    return buf;
+  }
+
+  let bvhBuf, triBuf, matBuf, lightBuf, sphereBuf;
+  function uploadSceneBuffers() {
+    if (bvhBuf) { bvhBuf.destroy(); triBuf.destroy(); matBuf.destroy(); lightBuf.destroy(); sphereBuf.destroy(); }
+    bvhBuf    = uploadWasmBuffer(wasm.bvh_ptr(),    wasm.bvh_bytes(),    GPUBufferUsage.STORAGE, 'BvhNodes');
+    triBuf    = uploadWasmBuffer(wasm.tri_ptr(),    wasm.tri_bytes(),    GPUBufferUsage.STORAGE, 'Triangles');
+    matBuf    = uploadWasmBuffer(wasm.mat_ptr(),    wasm.mat_bytes(),    GPUBufferUsage.STORAGE, 'Materials');
+    lightBuf  = uploadWasmBuffer(wasm.light_ptr(),  wasm.light_bytes(),  GPUBufferUsage.STORAGE, 'Lights');
+    sphereBuf = uploadWasmBuffer(wasm.sphere_ptr(), wasm.sphere_bytes(), GPUBufferUsage.STORAGE, 'Spheres');
+  }
+  uploadSceneBuffers();
+
+  // 2. Load Blender 5.3.1 OCIO LUTs sequentially (low peak RAM for iOS Jetsam!)
+  setStatus('Loading Blender 5.3.1 AgX OCIO LUTs...');
+  function parseLutInWasm(text, fnName) {
+    const encoded = new TextEncoder().encode(text);
+    const ptr = wasm.wasm_alloc(encoded.length);
+    mem().set(encoded, ptr);
+    const dim = wasm[fnName](ptr, encoded.length);
+    wasm.wasm_dealloc(ptr, encoded.length);
+    const outPtr = wasm.lut_ptr();
+    const outBytes = wasm.lut_bytes();
+    return { dim, data: new Uint8Array(wasm.memory.buffer, outPtr, outBytes).slice() };
+  }
+
+  function createLut3D(label, dim, bytes) {
+    const tex = device.createTexture({
+      label, size: [dim, dim, dim], dimension: '3d', format: 'rgba16float',
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+    });
+    device.queue.writeTexture({ texture: tex }, bytes, { bytesPerRow: dim * 8, rowsPerImage: dim }, [dim, dim, dim]);
+    return tex.createView();
+  }
+
+  function createLut1D(label, len, bytes) {
+    const tex = device.createTexture({
+      label, size: [len, 1, 1], dimension: '2d', format: 'rgba16float',
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+    });
+    device.queue.writeTexture({ texture: tex }, bytes, { bytesPerRow: len * 8, rowsPerImage: 1 }, [len, 1, 1]);
+    return tex.createView();
+  }
+
+  const agxLut = parseLutInWasm(await loadText('../assets/luts/AgX_Base_sRGB.cube'), 'parse_cube_lut');
+  const lutAgxView = createLut3D('AgX_Base_sRGB', agxLut.dim, agxLut.data);
+  const fcLut = parseLutInWasm(await loadText('../assets/luts/AgX_False_Color.spi1d'), 'parse_spi1d_lut');
+  const lutFcView = createLut1D('AgX_False_Color', fcLut.dim, fcLut.data);
+
+  let lutPbrView = lutAgxView;
+  let pbrLoaded = false;
+  async function ensurePbrLut() {
+    if (pbrLoaded) return;
+    pbrLoaded = true;
+    try {
+      const pbrLut = parseLutInWasm(await loadText('../assets/luts/pbrNeutral.cube'), 'parse_cube_lut');
+      lutPbrView = createLut3D('pbrNeutral', pbrLut.dim, pbrLut.data);
+      rebuildDispBG();
+      touchDisplay();
+    } catch (e) { console.warn('pbrNeutral load error:', e); }
+  }
+
+  // 3. Compile TURBO WGSL shaders
+  setStatus('Compiling Turbo RIS + f16 WGSL pipelines...');
+  const [ptWgsl, dnWgsl, dispWgsl] = await Promise.all([
+    loadText('../shaders_turbo/pathtrace_turbo.wgsl'),
+    loadText('../shaders_turbo/denoise_turbo.wgsl'),
+    loadText('../shaders_turbo/display_turbo.wgsl'),
+  ]);
+
+  const lutSampler = device.createSampler({
+    addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge', addressModeW: 'clamp-to-edge',
+    magFilter: 'linear', minFilter: 'linear',
+  });
+
+  const canvas = $('viewport');
+  const ctx = canvas.getContext('webgpu');
+  const canvasFormat = navigator.gpu.getPreferredCanvasFormat();
+  ctx.configure({ device, format: canvasFormat, alphaMode: 'opaque' });
+
+  const ptModule   = device.createShaderModule({ label: 'pathtrace_turbo.wgsl', code: ptWgsl });
+  const dnModule   = device.createShaderModule({ label: 'denoise_turbo.wgsl',   code: dnWgsl });
+  const dispModule = device.createShaderModule({ label: 'display_turbo.wgsl',   code: dispWgsl });
+
+  const ptPipeline   = device.createComputePipeline({ layout: 'auto', compute: { module: ptModule, entryPoint: 'main' } });
+  const dnHPipeline  = device.createComputePipeline({ layout: 'auto', compute: { module: dnModule, entryPoint: 'pass_h' } });
+  const dnVPipeline  = device.createComputePipeline({ layout: 'auto', compute: { module: dnModule, entryPoint: 'pass_v' } });
+  const dispPipeline = device.createRenderPipeline({
+    layout: 'auto',
+    vertex: { module: dispModule, entryPoint: 'vs_main' },
+    fragment: { module: dispModule, entryPoint: 'fs_main', targets: [{ format: canvasFormat }] },
+    primitive: { topology: 'triangle-list' },
+  });
+
+  const ptUniformBuf   = device.createBuffer({ size: wasm.uniforms_bytes(), usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  const dnUniformBuf   = device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  const dispUniformBuf = device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+
+  const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  const isTouch = isIOS || window.matchMedia('(pointer: coarse)').matches;
+  if (isTouch) document.body.classList.add('touch-device');
+
+  const initMeta = LEVEL_META[initLevel];
+  const state = {
+    level: initLevel,
+    viewIdx: initView,
+    pendingLevel: null,
+    viewTransform: initViewTransform,
+    agxLook: 1,
+    exposure: 0.15,
+    gamma: 1.0,
+    bloom: 0.045,
+    maxBounces: isTouch ? 5 : 6,
+    maxSpp: targetSpp > 0 ? targetSpp : (isTouch ? 80 : 192),
+    renderScale: fixedScale ?? (isTouch ? 0.75 : 0.85),
+    adaptiveThreshold: isTouch ? 0.028 : 0.018,
+    filterGlossy: 0.45,
+    autoFps: true, // Auto-60fps motion governor (scales motion res smoothly to hit 50-60 FPS!)
+    motionScale: isTouch ? 0.50 : 0.65,
+    denoise: true,
+    showMonoliths: initMonoliths,
+    lightMask: 0b0111,
+    sunEl: initMeta.sunEl,
+    sunAz: initMeta.sunAz,
+    sunAngle: 4.5,
+    sunStrength: initMeta.sunStrength,
+    skyStrength: initMeta.skyStrength,
+    focalMm: initMeta.focals[Math.min(3, Math.max(0, initView))],
+    fstop: 0.0,
+    focusDist: 4.5,
+    flyMode: false,
+    crouch: false,
+    hudVisible: !hideHud,
+    frameIndex: 0,
+    sampleCount: 0,
+    width: 1,
+    height: 1,
+    activeWidth: 1,
+    activeHeight: 1,
+    inMotionMode: false,
+    fpsSmooth: 60,
+    needsDisplayRefresh: true,
+    lastMoveAt: 0,
+  };
+
+  // Packed Turbo Buffers: 40% LESS VRAM than stock!
+  //   accumBuf (16 B/px) + gBuf (16 B/px) + dnAF16Buf (8 B/px) + dnBF16Buf (8 B/px) = 48 B/px!
+  let accumBuf, gBuf, dnAF16Buf, dnBF16Buf;
+  let ptBG, dnHBG, dnHCopyBG, dnVBG, dispBG;
+
+  function rebuildPtBG() {
+    if (!accumBuf || !gBuf) return;
+    ptBG = device.createBindGroup({
+      layout: ptPipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: ptUniformBuf } },
+        { binding: 1, resource: { buffer: bvhBuf } },
+        { binding: 2, resource: { buffer: triBuf } },
+        { binding: 3, resource: { buffer: matBuf } },
+        { binding: 4, resource: { buffer: lightBuf } },
+        { binding: 5, resource: { buffer: sphereBuf } },
+        { binding: 6, resource: { buffer: accumBuf } },
+        { binding: 7, resource: { buffer: gBuf } },
+      ],
+    });
+  }
+
+  function rebuildDispBG() {
+    if (!dnBF16Buf) return;
+    dispBG = device.createBindGroup({
+      layout: dispPipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: dispUniformBuf } },
+        { binding: 1, resource: { buffer: dnBF16Buf } },
+        { binding: 2, resource: lutAgxView },
+        { binding: 3, resource: lutPbrView },
+        { binding: 4, resource: lutFcView },
+        { binding: 5, resource: lutSampler },
+      ],
+    });
+  }
+
+  function allocateRenderTargets() {
+    const dpr = isTouch ? Math.min(window.devicePixelRatio || 1, 1.5) : Math.min(window.devicePixelRatio || 1, 1.25);
+    const maxDim = isTouch ? 820 : 1440;
+    let w = Math.max(64, Math.floor(window.innerWidth * dpr * state.renderScale));
+    let h = Math.max(64, Math.floor(window.innerHeight * dpr * state.renderScale));
+    if (Math.max(w, h) > maxDim) {
+      const s = maxDim / Math.max(w, h);
+      w = Math.max(64, Math.floor(w * s));
+      h = Math.max(64, Math.floor(h * s));
+    }
+    w = Math.max(64, w & ~1);
+    h = Math.max(64, h & ~1);
+    if (w === state.width && h === state.height && accumBuf) return;
+
+    canvas.width = w;
+    canvas.height = h;
+    state.width = w;
+    state.height = h;
+    state.activeWidth = w;
+    state.activeHeight = h;
+    state.sampleCount = 0;
+    state.needsDisplayRefresh = true;
+
+    if (accumBuf) { accumBuf.destroy(); gBuf.destroy(); dnAF16Buf.destroy(); dnBF16Buf.destroy(); }
+    const pxCount = w * h;
+    accumBuf  = device.createBuffer({ label: 'AccumF32',  size: pxCount * 16, usage: GPUBufferUsage.STORAGE });
+    gBuf      = device.createBuffer({ label: 'PackedGBuf', size: pxCount * 16, usage: GPUBufferUsage.STORAGE });
+    dnAF16Buf = device.createBuffer({ label: 'DenoiseAF16', size: pxCount * 8, usage: GPUBufferUsage.STORAGE });
+    dnBF16Buf = device.createBuffer({ label: 'DenoiseBF16', size: pxCount * 8, usage: GPUBufferUsage.STORAGE });
+
+    rebuildPtBG();
+
+    dnHBG = device.createBindGroup({
+      layout: dnHPipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: dnUniformBuf } },
+        { binding: 1, resource: { buffer: accumBuf } },
+        { binding: 2, resource: { buffer: gBuf } },
+        { binding: 3, resource: { buffer: dnAF16Buf } },
+      ],
+    });
+    // Direct pack copy into dnBF16Buf when Denoiser is OFF (1 micro-pass, skips pass_v!)
+    dnHCopyBG = device.createBindGroup({
+      layout: dnHPipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: dnUniformBuf } },
+        { binding: 1, resource: { buffer: accumBuf } },
+        { binding: 2, resource: { buffer: gBuf } },
+        { binding: 3, resource: { buffer: dnBF16Buf } },
+      ],
+    });
+    dnVBG = device.createBindGroup({
+      layout: dnVPipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: dnUniformBuf } },
+        { binding: 2, resource: { buffer: gBuf } },
+        { binding: 3, resource: { buffer: dnBF16Buf } },
+        { binding: 4, resource: { buffer: dnAF16Buf } },
+      ],
+    });
+
+    rebuildDispBG();
+  }
+
+  allocateRenderTargets();
+  let resizeTimer = null;
+  window.addEventListener('resize', () => {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(allocateRenderTargets, isTouch ? 120 : 40);
+  });
+
+  function syncWasmParams() {
+    wasm.set_camera_lens(state.focalMm, state.fstop, state.focusDist);
+    wasm.set_player_modes(state.flyMode ? 1 : 0, state.crouch ? 1 : 0);
+    wasm.set_sun(state.sunEl, state.sunAz, state.sunAngle, state.sunStrength, state.skyStrength);
+    wasm.set_cycles_sampling(state.adaptiveThreshold, state.filterGlossy);
+  }
+  syncWasmParams();
+
+  // --- UI & Input Wiring ---
+  function syncHudVisibility() {
+    $('hud-top-left').classList.toggle('hidden-hud', !state.hudVisible);
+    $('hud-bottom').classList.toggle('hidden-hud', !state.hudVisible);
+    $('mobile-bar').classList.toggle('hidden-hud', !state.hudVisible);
+    $('btn-show-ui').style.display = (!state.hudVisible && (isTouch || window.innerWidth <= 720)) ? 'block' : 'none';
+    if (!state.hudVisible) $('panel-right').classList.add('collapsed');
+  }
+  syncHudVisibility();
+
+  $('btn-close-panel').addEventListener('click', () => $('panel-right').classList.add('collapsed'));
+  $('m-btn-panel').addEventListener('click', () => $('panel-right').classList.toggle('collapsed'));
+  $('m-btn-hide').addEventListener('click', () => { state.hudVisible = false; syncHudVisibility(); });
+  $('btn-show-ui').addEventListener('click', () => { state.hudVisible = true; syncHudVisibility(); });
+
+  $('sel-view').value = String(state.viewTransform);
+  $('btn-monoliths').classList.toggle('active', state.showMonoliths);
+  $('btn-monoliths').textContent = `BSDF Study [V]: ${state.showMonoliths ? 'ON' : 'OFF'}`;
+  $('rng-bounces').value = String(state.maxBounces);
+  $('val-bounces').textContent = String(state.maxBounces);
+  $('rng-maxspp').value = String(state.maxSpp);
+  $('val-maxspp').textContent = String(state.maxSpp);
+  $('rng-scale').value = String(state.renderScale);
+  $('val-scale').textContent = `${Math.round(state.renderScale * 100)}%`;
+  $('rng-adapt').value = String(state.adaptiveThreshold);
+  $('val-adapt').textContent = state.adaptiveThreshold > 0.001 ? state.adaptiveThreshold.toFixed(3) : 'OFF';
+  $('rng-fglossy').value = String(state.filterGlossy);
+  $('val-fglossy').textContent = state.filterGlossy > 0.001 ? state.filterGlossy.toFixed(2) : 'OFF';
+  $('rng-bloom').value = String(state.bloom);
+  $('val-bloom').textContent = state.bloom.toFixed(3);
+
+  const PRESETS = {
+    fast:     { renderScale: 0.60, maxBounces: 4, maxSpp: 48,  bloom: 0.030, adaptiveThreshold: 0.035 },
+    balanced: { renderScale: 0.75, maxBounces: 5, maxSpp: 80,  bloom: 0.045, adaptiveThreshold: 0.025 },
+    high:     { renderScale: 0.90, maxBounces: 8, maxSpp: 192, bloom: 0.050, adaptiveThreshold: 0.015 },
+  };
+  function syncPresetHighlight() {
+    document.querySelectorAll('[data-preset]').forEach((b) => {
+      const p = PRESETS[b.dataset.preset];
+      const match = Math.abs(state.renderScale - p.renderScale) < 0.03 && state.maxBounces === p.maxBounces;
+      b.classList.toggle('active', match);
+    });
+  }
+  syncPresetHighlight();
+  document.querySelectorAll('[data-preset]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const p = PRESETS[btn.dataset.preset];
+      state.renderScale = p.renderScale;
+      state.maxBounces = p.maxBounces;
+      state.maxSpp = p.maxSpp;
+      state.bloom = p.bloom;
+      state.adaptiveThreshold = p.adaptiveThreshold;
+      $('rng-scale').value = String(state.renderScale);
+      $('val-scale').textContent = `${Math.round(state.renderScale * 100)}%`;
+      $('rng-bounces').value = String(state.maxBounces);
+      $('val-bounces').textContent = String(state.maxBounces);
+      $('rng-maxspp').value = String(state.maxSpp);
+      $('val-maxspp').textContent = String(state.maxSpp);
+      $('rng-bloom').value = String(state.bloom);
+      $('val-bloom').textContent = state.bloom.toFixed(3);
+      $('rng-adapt').value = String(state.adaptiveThreshold);
+      $('val-adapt').textContent = state.adaptiveThreshold > 0.001 ? state.adaptiveThreshold.toFixed(3) : 'OFF';
+      syncWasmParams();
+      syncPresetHighlight();
+      allocateRenderTargets();
+      showToast(`Turbo Preset: ${btn.textContent}`);
+    });
+  });
+
+  function resetAccum() { state.sampleCount = 0; state.needsDisplayRefresh = true; }
+  function markCameraMotion() { state.sampleCount = 0; state.lastMoveAt = performance.now(); state.needsDisplayRefresh = true; }
+  function touchDisplay() { state.needsDisplayRefresh = true; }
+  if (state.viewTransform === 1) ensurePbrLut();
+
+  function syncLevelUI() {
+    const meta = LEVEL_META[state.level];
+    $('hud-title').textContent = `CYCLES TURBO — ${meta.name}`;
+    $('hud-gpu').textContent = `TURBO RIS + F16 GBUF (${triCount} TRIS / ${bvhCount} NODES) · ${gpuLabel}`;
+    for (let i = 0; i < 4; i++) {
+      const el = $(`bm-${i}`);
+      if (el) el.textContent = meta.views[i];
+    }
+    document.querySelectorAll('[data-lvl]').forEach((b) => {
+      b.classList.toggle('active', parseInt(b.dataset.lvl, 10) === state.level);
+    });
+    $('rng-el').value = String(state.sunEl);
+    $('val-el').textContent = `${state.sunEl}°`;
+    $('rng-az').value = String(state.sunAz);
+    $('val-az').textContent = `${state.sunAz}°`;
+    $('rng-focal').value = String(state.focalMm);
+    $('val-focal').textContent = `${state.focalMm} mm`;
+  }
+
+  function applyPendingLevel() {
+    if (state.pendingLevel === null) return;
+    const lvl = state.pendingLevel;
+    state.pendingLevel = null;
+    const tStart = performance.now();
+    wasm.load_level(lvl);
+    triCount = wasm.tri_count();
+    bvhCount = wasm.bvh_count();
+    uploadSceneBuffers();
+    rebuildPtBG();
+    state.level = lvl;
+    state.viewIdx = 0;
+    const meta = LEVEL_META[lvl];
+    state.sunEl = meta.sunEl;
+    state.sunAz = meta.sunAz;
+    state.sunStrength = meta.sunStrength;
+    state.skyStrength = meta.skyStrength;
+    state.focalMm = meta.focals[0];
+    syncWasmParams();
+    syncLevelUI();
+    state.inMotionMode = false;
+    resetAccum();
+    console.log(`[TURBO] Switched to L${lvl} (${meta.name}): ${triCount} tris -> ${bvhCount} nodes in ${(performance.now() - tStart).toFixed(1)}ms`);
+    showToast(meta.toast);
+  }
+
+  function requestLevelSwitch(lvl) {
+    state.pendingLevel = ((lvl % LEVEL_META.length) + LEVEL_META.length) % LEVEL_META.length;
+    state.needsDisplayRefresh = true;
+  }
+
+  document.querySelectorAll('[data-lvl]').forEach((btn) => {
+    btn.addEventListener('click', () => requestLevelSwitch(parseInt(btn.dataset.lvl, 10)));
+  });
+
+  $('m-btn-view').addEventListener('click', () => {
+    const nextIdx = (state.viewIdx + 1) % 4;
+    const btn = $(`bm-${nextIdx}`);
+    if (btn) btn.click();
+  });
+
+  document.querySelectorAll('[data-bm]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const idx = parseInt(btn.dataset.bm, 10);
+      state.viewIdx = idx;
+      wasm.apply_bookmark(idx);
+      const meta = LEVEL_META[state.level];
+      state.focalMm = meta.focals[idx] ?? 24;
+      $('rng-focal').value = String(state.focalMm);
+      $('val-focal').textContent = `${state.focalMm} mm`;
+      syncWasmParams();
+      resetAccum();
+      showToast(meta.views[idx] || btn.textContent);
+    });
+  });
+
+  $('sel-view').addEventListener('change', (e) => {
+    state.viewTransform = parseInt(e.target.value, 10);
+    if (state.viewTransform === 1) ensurePbrLut();
+    touchDisplay();
+  });
+  $('sel-look').addEventListener('change', (e) => { state.agxLook = parseInt(e.target.value, 10); touchDisplay(); });
+  $('rng-exp').addEventListener('input', (e) => {
+    state.exposure = parseFloat(e.target.value);
+    $('val-exp').textContent = `${state.exposure >= 0 ? '+' : ''}${state.exposure.toFixed(2)} EV`;
+    touchDisplay();
+  });
+  $('rng-bloom').addEventListener('input', (e) => {
+    state.bloom = parseFloat(e.target.value);
+    $('val-bloom').textContent = state.bloom.toFixed(3);
+    touchDisplay();
+  });
+  $('rng-bounces').addEventListener('input', (e) => {
+    state.maxBounces = parseInt(e.target.value, 10);
+    $('val-bounces').textContent = String(state.maxBounces);
+    syncPresetHighlight();
+    resetAccum();
+  });
+  $('rng-maxspp').addEventListener('input', (e) => {
+    state.maxSpp = parseInt(e.target.value, 10);
+    $('val-maxspp').textContent = String(state.maxSpp);
+    syncPresetHighlight();
+  });
+  $('rng-scale').addEventListener('input', (e) => {
+    state.renderScale = parseFloat(e.target.value);
+    $('val-scale').textContent = `${Math.round(state.renderScale * 100)}%`;
+    syncPresetHighlight();
+    allocateRenderTargets();
+  });
+  $('rng-adapt').addEventListener('input', (e) => {
+    state.adaptiveThreshold = parseFloat(e.target.value);
+    $('val-adapt').textContent = state.adaptiveThreshold > 0.001 ? state.adaptiveThreshold.toFixed(3) : 'OFF';
+    syncWasmParams();
+    resetAccum();
+  });
+  $('rng-fglossy').addEventListener('input', (e) => {
+    state.filterGlossy = parseFloat(e.target.value);
+    $('val-fglossy').textContent = state.filterGlossy > 0.001 ? state.filterGlossy.toFixed(2) : 'OFF';
+    syncWasmParams();
+    resetAccum();
+  });
+  $('btn-denoise').addEventListener('click', () => {
+    state.denoise = !state.denoise;
+    $('btn-denoise').classList.toggle('active', state.denoise);
+    $('btn-denoise').textContent = `2-Pass Denoise: ${state.denoise ? 'ON' : 'OFF'}`;
+    touchDisplay();
+  });
+  $('btn-auto-fps').addEventListener('click', () => {
+    state.autoFps = !state.autoFps;
+    $('btn-auto-fps').classList.toggle('active', state.autoFps);
+    $('btn-auto-fps').textContent = `Auto 60 FPS: ${state.autoFps ? 'ON' : 'OFF'}`;
+    resetAccum();
+  });
+  $('btn-monoliths').addEventListener('click', () => {
+    state.showMonoliths = !state.showMonoliths;
+    $('btn-monoliths').classList.toggle('active', state.showMonoliths);
+    $('btn-monoliths').textContent = `BSDF Study [V]: ${state.showMonoliths ? 'ON' : 'OFF'}`;
+    resetAccum();
+  });
+  $('rng-el').addEventListener('input', (e) => { state.sunEl = parseFloat(e.target.value); $('val-el').textContent = `${state.sunEl}°`; syncWasmParams(); resetAccum(); });
+  $('rng-az').addEventListener('input', (e) => { state.sunAz = parseFloat(e.target.value); $('val-az').textContent = `${state.sunAz}°`; syncWasmParams(); resetAccum(); });
+  $('rng-sang').addEventListener('input', (e) => { state.sunAngle = parseFloat(e.target.value); $('val-sang').textContent = `${state.sunAngle.toFixed(1)}°`; syncWasmParams(); resetAccum(); });
+  document.querySelectorAll('[data-lbit]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const bit = parseInt(btn.dataset.lbit, 10);
+      state.lightMask ^= bit;
+      btn.classList.toggle('active', (state.lightMask & bit) !== 0);
+      resetAccum();
+    });
+  });
+  $('rng-focal').addEventListener('input', (e) => { state.focalMm = parseFloat(e.target.value); $('val-focal').textContent = `${state.focalMm} mm`; syncWasmParams(); resetAccum(); });
+  $('rng-fstop').addEventListener('input', (e) => { state.fstop = parseFloat(e.target.value); $('val-fstop').textContent = state.fstop > 0.05 ? `f/${state.fstop.toFixed(1)}` : 'OFF'; syncWasmParams(); resetAccum(); });
+  $('rng-focus').addEventListener('input', (e) => { state.focusDist = parseFloat(e.target.value); $('val-focus').textContent = `${state.focusDist.toFixed(1)} m`; syncWasmParams(); resetAccum(); });
+  $('btn-fly').addEventListener('click', () => {
+    state.flyMode = !state.flyMode;
+    $('btn-fly').classList.toggle('active', state.flyMode);
+    $('btn-fly').textContent = `Fly Mode [F]: ${state.flyMode ? 'ON' : 'OFF'}`;
+    syncWasmParams();
+  });
+
+  function savePng() {
+    renderFrame(false);
+    const a = document.createElement('a');
+    a.download = `cycles_turbo_${state.sampleCount}spp.png`;
+    a.href = canvas.toDataURL('image/png');
+    a.click();
+    showToast(`Saved ${state.sampleCount} SPP PNG`);
+  }
+  $('btn-png').addEventListener('click', savePng);
+
+  // Desktop Pointer Lock + Mobile Virtual Joystick & Touch-Look
+  const keys = new Set();
+  canvas.addEventListener('click', () => {
+    if (!isTouch && canvas.requestPointerLock && document.pointerLockElement !== canvas) {
+      try { canvas.requestPointerLock(); } catch {}
+    }
+  });
+  document.addEventListener('pointerlockchange', () => {
+    $('reticle').classList.toggle('visible', document.pointerLockElement === canvas && state.hudVisible);
+  });
+  document.addEventListener('mousemove', (e) => {
+    if (document.pointerLockElement === canvas) {
+      wasm.rotate_camera(e.movementX * 0.0022, e.movementY * 0.0022);
+      markCameraMotion();
+    }
+  });
+
+  const joyBase = $('mobile-joy-base');
+  const joyKnob = $('mobile-joy-knob');
+  const touchState = { joyId: null, joyX: 0, joyY: 0, lookId: null, lookLastX: 0, lookLastY: 0 };
+
+  function updateJoystick(clientX, clientY) {
+    const rect = joyBase.getBoundingClientRect();
+    const cx = rect.left + rect.width * 0.5;
+    const cy = rect.top + rect.height * 0.5;
+    const maxR = rect.width * 0.42;
+    let dx = clientX - cx;
+    let dy = clientY - cy;
+    const dist = Math.hypot(dx, dy);
+    if (dist > maxR) { dx = (dx / dist) * maxR; dy = (dy / dist) * maxR; }
+    joyKnob.style.transform = `translate(calc(-50% + ${dx}px), calc(-50% + ${dy}px))`;
+    const normX = dx / maxR;
+    const normY = -dy / maxR;
+    touchState.joyX = Math.abs(normX) < 0.08 ? 0 : normX;
+    touchState.joyY = Math.abs(normY) < 0.08 ? 0 : normY;
+  }
+  function resetJoystick() {
+    touchState.joyId = null; touchState.joyX = 0; touchState.joyY = 0;
+    joyKnob.style.transform = 'translate(-50%, -50%)';
+  }
+  joyBase.addEventListener('touchstart', (e) => {
+    e.preventDefault(); document.body.classList.add('touch-device');
+    if (touchState.joyId === null && e.changedTouches.length > 0) {
+      const t = e.changedTouches[0]; touchState.joyId = t.identifier; updateJoystick(t.clientX, t.clientY);
+    }
+  }, { passive: false });
+  joyBase.addEventListener('touchmove', (e) => {
+    e.preventDefault();
+    for (const t of e.changedTouches) { if (t.identifier === touchState.joyId) { updateJoystick(t.clientX, t.clientY); break; } }
+  }, { passive: false });
+  joyBase.addEventListener('touchend', (e) => { for (const t of e.changedTouches) { if (t.identifier === touchState.joyId) resetJoystick(); } });
+  joyBase.addEventListener('touchcancel', resetJoystick);
+
+  canvas.addEventListener('touchstart', (e) => {
+    e.preventDefault(); document.body.classList.add('touch-device');
+    for (const t of e.changedTouches) {
+      if (touchState.lookId === null && t.identifier !== touchState.joyId) {
+        touchState.lookId = t.identifier; touchState.lookLastX = t.clientX; touchState.lookLastY = t.clientY; break;
+      }
+    }
+  }, { passive: false });
+  canvas.addEventListener('touchmove', (e) => {
+    e.preventDefault();
+    for (const t of e.changedTouches) {
+      if (t.identifier === touchState.lookId) {
+        const dx = t.clientX - touchState.lookLastX;
+        const dy = t.clientY - touchState.lookLastY;
+        touchState.lookLastX = t.clientX; touchState.lookLastY = t.clientY;
+        wasm.rotate_camera(dx * 0.0048, dy * 0.0048);
+        markCameraMotion();
+        break;
+      }
+    }
+  }, { passive: false });
+  const endLook = (e) => { for (const t of e.changedTouches) { if (t.identifier === touchState.lookId) touchState.lookId = null; } };
+  canvas.addEventListener('touchend', endLook);
+  canvas.addEventListener('touchcancel', endLook);
+
+  window.addEventListener('keydown', (e) => {
+    keys.add(e.code);
+    if (e.code === 'Tab') { e.preventDefault(); $('panel-right').classList.toggle('collapsed'); }
+    else if (e.code === 'KeyH') { state.hudVisible = !state.hudVisible; syncHudVisibility(); }
+    else if (e.code === 'KeyV') { $('btn-monoliths').click(); }
+    else if (e.code === 'KeyN') { $('btn-denoise').click(); }
+    else if (e.code === 'KeyF') { $('btn-fly').click(); }
+    else if (e.code === 'KeyC') { state.crouch = !state.crouch; syncWasmParams(); resetAccum(); }
+    else if (e.code === 'KeyT') {
+      state.viewTransform = (state.viewTransform + 1) % VIEW_NAMES.length;
+      if (state.viewTransform === 1) ensurePbrLut();
+      $('sel-view').value = String(state.viewTransform);
+      touchDisplay();
+      showToast(`View: ${VIEW_NAMES[state.viewTransform]}`);
+    } else if (e.code === 'KeyL') {
+      state.agxLook = (state.agxLook + 1) % LOOK_NAMES.length;
+      $('sel-look').value = String(state.agxLook);
+      touchDisplay();
+      showToast(`AgX Look: ${LOOK_NAMES[state.agxLook]}`);
+    } else if (e.code === 'F1' || e.code === 'F2' || e.code === 'F3' || e.code === 'F4') {
+      e.preventDefault();
+      document.querySelector(`[data-bm="${parseInt(e.code[1], 10) - 1}"]`).click();
+    } else if (e.code === 'F12') { e.preventDefault(); savePng(); }
+    else if (e.code === 'Digit1' || e.code === 'Digit2' || e.code === 'Digit3' || e.code === 'Digit4') {
+      document.querySelector(`[data-lbit="${1 << (parseInt(e.code[5], 10) - 1)}"]`).click();
+    } else if (e.code === 'BracketLeft') { requestLevelSwitch(state.level - 1); }
+    else if (e.code === 'BracketRight') { requestLevelSwitch(state.level + 1); }
+    else if (e.code === 'ArrowUp') { state.sunEl = Math.min(85, state.sunEl + 4); $('rng-el').value = state.sunEl; $('val-el').textContent = `${state.sunEl}°`; syncWasmParams(); resetAccum(); }
+    else if (e.code === 'ArrowDown') { state.sunEl = Math.max(8, state.sunEl - 4); $('rng-el').value = state.sunEl; $('val-el').textContent = `${state.sunEl}°`; syncWasmParams(); resetAccum(); }
+    else if (e.code === 'ArrowLeft') { state.sunAz = (state.sunAz + 350) % 360; $('rng-az').value = state.sunAz; $('val-az').textContent = `${state.sunAz}°`; syncWasmParams(); resetAccum(); }
+    else if (e.code === 'ArrowRight') { state.sunAz = (state.sunAz + 10) % 360; $('rng-az').value = state.sunAz; $('val-az').textContent = `${state.sunAz}°`; syncWasmParams(); resetAccum(); }
+    else if (e.code === 'Equal') { state.exposure = Math.min(2.5, state.exposure + 0.15); $('rng-exp').value = state.exposure; $('val-exp').textContent = `${state.exposure >= 0 ? '+' : ''}${state.exposure.toFixed(2)} EV`; touchDisplay(); }
+    else if (e.code === 'Minus') { state.exposure = Math.max(-2.5, state.exposure - 0.15); $('rng-exp').value = state.exposure; $('val-exp').textContent = `${state.exposure >= 0 ? '+' : ''}${state.exposure.toFixed(2)} EV`; touchDisplay(); }
+  });
+  window.addEventListener('keyup', (e) => keys.delete(e.code));
+
+  syncLevelUI();
+  $('loading').classList.add('hidden');
+
+  const dnScratch = new Uint32Array(8);
+  const dispScratch = new ArrayBuffer(32);
+  const dispU32 = new Uint32Array(dispScratch);
+  const dispF32 = new Float32Array(dispScratch);
+
+  let gpuBusy = false;
+  let lastHudUpdate = 0;
+  let lastRenderTime = performance.now();
+  let lastGpuSubmitTime = performance.now();
+
+  function renderFrame(traceRays) {
+    if (gpuBusy) return;
+    gpuBusy = true;
+
+    const nowMs = performance.now();
+    const isMoving = (nowMs - state.lastMoveAt) < 200;
+    const wantMotionMode = state.autoFps && isMoving && targetSpp === 0;
+
+    if (wantMotionMode !== state.inMotionMode) {
+      state.inMotionMode = wantMotionMode;
+      state.sampleCount = 0;
+    }
+
+    // Dynamic Auto-60fps motion resolution (keeps exact aspect ratio, zero buffer realloc!)
+    let rw = state.width;
+    let rh = state.height;
+    if (state.inMotionMode) {
+      rw = Math.max(64, Math.floor(state.width * state.motionScale) & ~1);
+      rh = Math.max(64, Math.floor(state.height * state.motionScale) & ~1);
+    }
+    state.activeWidth = rw;
+    state.activeHeight = rh;
+
+    // 2-3 bounces during fast motion (3 for Poolrooms/Atrium glass, 2 for opaque Backrooms/Gothic/Palazzo!), full bounces when still
+    const motionBounces = (state.level === 0 || state.level === 2) ? 3 : 2;
+    const activeBounces = state.inMotionMode ? Math.min(state.maxBounces, motionBounces) : state.maxBounces;
+    const spp = traceRays ? (targetSpp > 0 ? Math.min(4, Math.max(1, targetSpp - state.sampleCount)) : 1) : 0;
+
+    if (traceRays) {
+      const renderDt = (nowMs - lastRenderTime) * 0.001;
+      lastRenderTime = nowMs;
+      if (renderDt > 0.002 && renderDt < 0.5) {
+        const instFps = Math.min(120, 1.0 / renderDt);
+        state.fpsSmooth = state.fpsSmooth * 0.80 + instFps * 0.20;
+      }
+
+      state.frameIndex = (state.frameIndex + 1) >>> 0;
+      state.sampleCount += spp;
+
+      const uPtr = wasm.prepare_uniforms(
+        rw, rh, state.frameIndex, state.sampleCount,
+        activeBounces, spp, state.lightMask, state.showMonoliths ? 1 : 0,
+      );
+      device.queue.writeBuffer(ptUniformBuf, 0, mem(), uPtr, wasm.uniforms_bytes());
+    }
+
+    // 2-pass separable bilateral denoiser (stride 2 on 1-SPP motion frames -> wide clean sweep, stride 1 when settling)
+    dnScratch[0] = rw;
+    dnScratch[1] = rh;
+    dnScratch[2] = state.sampleCount <= 1 ? 2 : 1;
+    dnScratch[3] = state.sampleCount;
+    dnScratch[4] = state.denoise ? 1 : 0;
+    device.queue.writeBuffer(dnUniformBuf, 0, dnScratch);
+
+    dispU32[0] = rw;
+    dispU32[1] = rh;
+    dispU32[2] = state.viewTransform;
+    dispU32[3] = state.agxLook;
+    dispF32[4] = state.exposure;
+    dispF32[5] = state.gamma;
+    dispF32[6] = state.inMotionMode ? 0.0 : state.bloom;
+    dispU32[7] = 0;
+    device.queue.writeBuffer(dispUniformBuf, 0, dispScratch);
+
+    const enc = device.createCommandEncoder();
+    const wgX = Math.ceil(rw / 8);
+    const wgY = Math.ceil(rh / 8);
+
+    if (traceRays) {
+      const p1 = enc.beginComputePass();
+      p1.setPipeline(ptPipeline);
+      p1.setBindGroup(0, ptBG);
+      p1.dispatchWorkgroups(wgX, wgY, 1);
+      p1.end();
+    }
+
+    if (state.denoise) {
+      // Separable 2-pass f16 denoiser (Pass H -> dnAF16, Pass V -> dnBF16)
+      const ph = enc.beginComputePass();
+      ph.setPipeline(dnHPipeline);
+      ph.setBindGroup(0, dnHBG);
+      ph.dispatchWorkgroups(wgX, wgY, 1);
+      ph.end();
+
+      const pv = enc.beginComputePass();
+      pv.setPipeline(dnVPipeline);
+      pv.setBindGroup(0, dnVBG);
+      pv.dispatchWorkgroups(wgX, wgY, 1);
+      pv.end();
+    } else {
+      // Direct 1-pass pack copy accumBuf -> dnBF16 (skips Pass V completely!)
+      const pc = enc.beginComputePass();
+      pc.setPipeline(dnHPipeline);
+      pc.setBindGroup(0, dnHCopyBG);
+      pc.dispatchWorkgroups(wgX, wgY, 1);
+      pc.end();
+    }
+
+    const p3 = enc.beginRenderPass({
+      colorAttachments: [{
+        view: ctx.getCurrentTexture().createView(),
+        clearValue: { r: 0, g: 0, b: 0, a: 1 },
+        loadOp: 'clear',
+        storeOp: 'store',
+      }],
+    });
+    p3.setPipeline(dispPipeline);
+    p3.setBindGroup(0, dispBG);
+    p3.draw(3);
+    p3.end();
+
+    lastGpuSubmitTime = performance.now();
+    device.queue.submit([enc.finish()]);
+    state.needsDisplayRefresh = false;
+
+    const wasMotion = state.inMotionMode;
+    const release = () => {
+      // Real-time Auto-60fps Governor: smoothly adapts motionScale to keep walking locked ~50-60 FPS!
+      if (wasMotion && state.autoFps) {
+        const gpuMs = performance.now() - lastGpuSubmitTime;
+        const targetMs = isTouch ? 18.5 : 14.5;
+        if (gpuMs > targetMs * 1.15 && state.motionScale > 0.42) {
+          state.motionScale = Math.max(0.42, state.motionScale - 0.04);
+        } else if (gpuMs < targetMs * 0.72 && state.motionScale < 0.72) {
+          state.motionScale = Math.min(0.72, state.motionScale + 0.02);
+        }
+      }
+      if (isIOS && !isMoving && state.sampleCount > 4) setTimeout(() => { gpuBusy = false; }, 2);
+      else gpuBusy = false;
+    };
+    device.queue.onSubmittedWorkDone().then(release, release);
+  }
+
+  let lastTime = performance.now();
+  function loop(now) {
+    requestAnimationFrame(loop);
+    if (document.hidden) { lastTime = now; return; }
+
+    const dt = Math.min(Math.max((now - lastTime) * 0.001, 0.001), 0.05);
+    lastTime = now;
+
+    const keyFwd = (keys.has('KeyW') ? 1 : 0) - (keys.has('KeyS') ? 1 : 0);
+    const keyRight = (keys.has('KeyD') ? 1 : 0) - (keys.has('KeyA') ? 1 : 0);
+    const fwd = Math.max(-1, Math.min(1, keyFwd + touchState.joyY));
+    const right = Math.max(-1, Math.min(1, keyRight + touchState.joyX));
+    const up = (keys.has('KeyE') ? 1 : 0) - (keys.has('KeyQ') ? 1 : 0);
+    const joyMag = Math.hypot(touchState.joyX, touchState.joyY);
+    const sprint = (keys.has('ShiftLeft') || keys.has('ShiftRight') || joyMag > 0.92) ? 1 : 0;
+    const jump = keys.has('Space') ? 1 : 0;
+
+    const moveRes = wasm.step_player(dt, fwd, right, up, sprint, jump);
+    if (moveRes === 2) {
+      resetAccum();
+      showToast('NON-EUCLIDEAN THRESHOLD');
+    } else if (moveRes === 1) {
+      markCameraMotion();
+    }
+
+    if (!gpuBusy && state.pendingLevel !== null) {
+      applyPendingLevel();
+    }
+
+    const needTrace = state.sampleCount < state.maxSpp || (state.inMotionMode && (now - state.lastMoveAt) >= 200);
+    if (!gpuBusy && (needTrace || state.needsDisplayRefresh)) {
+      renderFrame(needTrace);
+    }
+
+    if (targetSpp > 0 && state.sampleCount >= targetSpp) {
+      window.__CYCLES_READY__ = true;
+    }
+
+    if (now - lastHudUpdate > 180) {
+      lastHudUpdate = now;
+      const tag = state.sampleCount >= state.maxSpp ? ' (IDLE)' : (state.inMotionMode ? ` (${Math.round(state.motionScale * 100)}%)` : '');
+      const dispBounces = state.inMotionMode ? Math.min(state.maxBounces, (state.level === 0 || state.level === 2) ? 3 : 2) : state.maxBounces;
+      $('hud-stats').textContent = `SPP: ${state.sampleCount}/${state.maxSpp}${tag} | FPS: ${Math.round(state.fpsSmooth)} | ${state.activeWidth}x${state.activeHeight} | BOUNCES: ${dispBounces} | 2P-DN: ${state.denoise ? 'ON' : 'OFF'}`;
+      const lookStr = state.viewTransform === 0 ? ` — ${LOOK_NAMES[state.agxLook]}` : '';
+      $('hud-cm').textContent = `VIEW: ${VIEW_NAMES[state.viewTransform]}${lookStr} | EXP: ${state.exposure >= 0 ? '+' : ''}${state.exposure.toFixed(2)} EV`;
+      const dofStr = state.fstop > 0.05 ? `f/${state.fstop.toFixed(1)}` : 'OFF';
+      $('hud-cam').textContent = `LENS: ${state.focalMm}mm | DOF: ${dofStr} | SUN: ${state.sunEl}°E / ${state.sunAz}°A`;
+    }
+  }
+  requestAnimationFrame(loop);
+}
+
+main().catch((err) => {
+  console.error(err);
+  setStatus(`Error: ${err.message}`);
+});
