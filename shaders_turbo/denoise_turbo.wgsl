@@ -56,8 +56,11 @@ fn load_into_shared_f32(slot: u32, idx: u32) {
     let nxy = unpack2x16float(g.y);
     let nzd = unpack2x16float(g.z);
     let src = accum_src[idx];
-    let is_d = g.w != 0u;
-    let eff_spp = select(max(f32(params.sample_count), 1.0), clamp(src.a, 1.0, 512.0), params.use_temporal_len != 0u);
+    let is_d = (g.w & 1u) != 0u;
+    // Effective SPP is PER PIXEL: SVGF history length when temporal is active, else the pixel's own sample count
+    // (gbuf.w bits 8..) -> freshly re-converging pixels get stronger filtering while converged ones stay razor sharp.
+    let px_n = f32(g.w >> 8u);
+    let eff_spp = select(select(max(f32(params.sample_count), 1.0), clamp(px_n, 1.0, 512.0), px_n >= 1.0), clamp(src.a, 1.0, 512.0), params.use_temporal_len != 0u);
     sh_v[slot] = select(src.rgb, src.rgb / safe_albedo(alb), is_d);
     sh_n[slot] = vec3<f32>(nxy.x, nxy.y, nzd.x);
     sh_a[slot] = alb;
@@ -73,7 +76,7 @@ fn load_into_shared_f16(slot: u32, idx: u32) {
     sh_v[slot] = v4.rgb;
     sh_n[slot] = vec3<f32>(nxy.x, nxy.y, nzd.x);
     sh_a[slot] = alb;
-    sh_dm[slot] = vec3<f32>(nzd.y, select(0.0, 1.0, g.w != 0u), v4.a);
+    sh_dm[slot] = vec3<f32>(nzd.y, select(0.0, 1.0, (g.w & 1u) != 0u), v4.a);
 }
 
 fn edge_weight_sh(c_n: vec3<f32>, c_a: vec3<f32>, c_d: f32, c_demod: f32, c_l: f32, s_slot: u32, sigma_c: f32, sigma_d: f32) -> f32 {

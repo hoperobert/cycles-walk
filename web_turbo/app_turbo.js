@@ -246,11 +246,12 @@ async function main() {
 
   // 3. Compile TURBO WGSL shaders (PathTrace + SVGF Temporal Reprojection + On-Chip SRAM Denoise + OCIO Display)
   setStatus('Compiling Turbo SVGF-RT + vMF + f16 WGSL pipelines...');
-  const [ptWgsl, tmpWgsl, dnWgsl, dispWgsl] = await Promise.all([
+  const [ptWgsl, tmpWgsl, dnWgsl, dispWgsl, waterWgsl] = await Promise.all([
     loadText('../shaders_turbo/pathtrace_turbo.wgsl'),
     loadText('../shaders_turbo/temporal_turbo.wgsl'),
     loadText('../shaders_turbo/denoise_turbo.wgsl'),
     loadText('../shaders_turbo/display_turbo.wgsl'),
+    loadText('../shaders_turbo/water_sim_turbo.wgsl'),
   ]);
 
   const lutSampler = device.createSampler({
@@ -267,6 +268,8 @@ async function main() {
   const tmpModule  = device.createShaderModule({ label: 'temporal_turbo.wgsl',  code: tmpWgsl });
   const dnModule   = device.createShaderModule({ label: 'denoise_turbo.wgsl',   code: dnWgsl });
   const dispModule = device.createShaderModule({ label: 'display_turbo.wgsl',   code: dispWgsl });
+  const waterModule = device.createShaderModule({ label: 'water_sim_turbo.wgsl', code: waterWgsl });
+  const waterPipeline = device.createComputePipeline({ layout: 'auto', compute: { module: waterModule, entryPoint: 'main' } });
 
   const ptPipeline     = device.createComputePipeline({ layout: 'auto', compute: { module: ptModule, entryPoint: 'main' } });
   const tmpPipeline    = device.createComputePipeline({ layout: 'auto', compute: { module: tmpModule, entryPoint: 'main' } });
@@ -284,9 +287,148 @@ async function main() {
   const tmpUniformBuf  = device.createBuffer({ size: 128, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   const dnUniformBuf   = device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   const dispUniformBuf = device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-  // Unified World-Space 3D Hash Grid (65536 slots x 10 u32 = 2.62 MB): Radiance Cache + Online GPU vMF Path Guiding!
-  const cacheBuf       = device.createBuffer({ label: 'WorldSpaceGiCacheVmf', size: 65536 * 10 * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+  // Unified World-Space 3D Hash Grid (65536 slots x 12 u32 = 3.1 MB): Radiance Cache + vMF Guiding + Light Visibility Masks!
+  const cacheBuf       = device.createBuffer({ label: 'WorldSpaceGiCacheVmf', size: 65536 * 12 * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
   const turboFlagsF32  = new Float32Array(2); // [0]=pad_u0 (giCache flag), [1]=pad_u1 (volDensity)
+
+  // ---- Real-Time GPU Water Solver (height field, 256x256) ----
+  const WATER_RES = 256;
+  // Per-world simulated water rectangle: [xMin, zMin, xMax, zMax, surfaceY]
+  const WATER_RECTS = {
+    2: [-8.0, -8.0, 8.0, 8.0, -0.05],      // Dreamcore Poolrooms atrium
+    5: [-3.06, -7.16, 3.06, 10.56, -0.04],  // Prism Conservatory reflecting pool
+    6: [-6.02, -6.02, 6.02, 6.02, -0.05],   // Obsidian Bathhouse thermal basin
+    9: [-10.0, -14.0, 10.0, 16.0, -0.04],   // Sunken Cathedral flooded nave
+  };
+  const waterTexA = device.createTexture({ label: 'WaterSimA', size: [WATER_RES, WATER_RES], format: 'rgba32float', usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC });
+  const waterTexB = device.createTexture({ label: 'WaterSimB', size: [WATER_RES, WATER_RES], format: 'rgba32float', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+  const waterViewA = waterTexA.createView();
+  const waterViewB = waterTexB.createView();
+  const waterUniBuf = device.createBuffer({ size: 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  const simUniBufs = [0, 1, 2].map(() => device.createBuffer({ size: 32 + 16 * 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }));
+  const simScratch = new ArrayBuffer(32 + 16 * 16);
+  const simU32 = new Uint32Array(simScratch);
+  const simF32 = new Float32Array(simScratch);
+  const waterZeros = new Float32Array(WATER_RES * WATER_RES * 4);
+  const waterSimBGs = simUniBufs.map((ub) => device.createBindGroup({
+    layout: waterPipeline.getBindGroupLayout(0),
+    entries: [
+      { binding: 0, resource: { buffer: ub } },
+      { binding: 1, resource: waterViewB },
+      { binding: 2, resource: waterViewA },
+    ],
+  }));
+  const water = { rect: null, impulses: [], lastImpulseAt: -1e9, lastSimAt: 0, prevX: 0, prevZ: 0, hasPrev: false };
+
+  // Blender Principled Volume world-fog presets per world: [density, anisotropy g, height falloff, base y, color]
+  const FOG_PRESETS = {
+    0: [0.003, 0.60, 0.00, 0.0, [0.95, 0.96, 1.00]],
+    1: [0.000, 0.30, 0.00, 0.0, [1.00, 1.00, 1.00]],
+    2: [0.004, 0.55, 0.20, 0.0, [0.92, 0.98, 1.00]],
+    3: [0.002, 0.60, 0.00, 0.0, [1.00, 0.96, 0.92]],
+    4: [0.014, 0.40, 0.35, 0.0, [0.82, 0.86, 0.95]],  // Gothic ground mist
+    5: [0.008, 0.65, 0.05, 0.0, [0.96, 0.98, 1.00]],
+    6: [0.016, 0.45, 0.45, -0.05, [0.92, 0.95, 0.98]], // Bathhouse low steam over the pools
+    7: [0.005, 0.70, 0.00, 0.0, [1.00, 0.98, 0.95]],
+    8: [0.011, 0.70, 0.04, 0.0, [1.00, 0.97, 0.92]],
+    9: [0.014, 0.65, 0.06, 0.0, [0.97, 0.96, 0.93]],
+  };
+  const fog = { density: 0, g: 0.6, falloff: 0, baseY: 0, color: [1, 1, 1], domain: 30 };
+  function applyFogPreset(lvl) {
+    const p = FOG_PRESETS[lvl] || FOG_PRESETS[0];
+    fog.density = p[0]; fog.g = p[1]; fog.falloff = p[2]; fog.baseY = p[3]; fog.color = p[4];
+    if ($('rng-fog')) {
+      $('rng-fog').value = String(fog.density); $('val-fog').textContent = fog.density.toFixed(3);
+      $('rng-fogg').value = String(fog.g); $('val-fogg').textContent = fog.g.toFixed(2);
+      $('rng-fogh').value = String(fog.falloff); $('val-fogh').textContent = fog.falloff.toFixed(2);
+    }
+  }
+
+  function syncWaterForLevel(lvl) {
+    water.rect = WATER_RECTS[lvl] || null;
+    water.impulses.length = 0;
+    water.lastImpulseAt = -1e9;
+    water.hasPrev = false;
+    device.queue.writeTexture({ texture: waterTexB }, waterZeros, { bytesPerRow: WATER_RES * 16 }, [WATER_RES, WATER_RES]);
+    writeEnvUniforms();
+  }
+
+  function writeEnvUniforms() {
+    const wf = new Float32Array(16);
+    if (water.rect) {
+      wf[0] = water.rect[0]; wf[1] = water.rect[1]; wf[2] = water.rect[2]; wf[3] = water.rect[3];
+      wf[4] = water.rect[4]; wf[5] = 1.0;
+    } else {
+      wf[2] = 1.0; wf[3] = 1.0; wf[4] = -999.0; wf[5] = 0.0;
+    }
+    wf[6] = WATER_RES;
+    wf[7] = 1.6; // Beer-Lambert absorption scale (per metre)
+    wf[8] = fog.color[0]; wf[9] = fog.color[1]; wf[10] = fog.color[2];
+    wf[11] = fog.g;
+    wf[12] = fog.falloff;
+    wf[13] = fog.baseY;
+    wf[14] = fog.domain;
+    device.queue.writeBuffer(waterUniBuf, 0, wf);
+  }
+
+  function addWaterImpulse(x, z, radiusM, strengthM) {
+    if (!water.rect || water.impulses.length >= 16) return;
+    const [x0, z0, x1, z1] = water.rect;
+    if (x < x0 || x > x1 || z < z0 || z > z1) return;
+    const cx = (x1 - x0) / WATER_RES;
+    const u = ((x - x0) / (x1 - x0)) * WATER_RES;
+    const v = ((z - z0) / (z1 - z0)) * WATER_RES;
+    water.impulses.push([u, v, Math.max(1.2, radiusM / cx), strengthM]);
+    water.lastImpulseAt = performance.now();
+  }
+  applyFogPreset(initLevel);
+  syncWaterForLevel(initLevel);
+
+  // ---- 64x64 Void-and-Cluster Blue-Noise Mask (Ulichney 1993), generated once at startup ----
+  function generateBlueNoise(N) {
+    const total = N * N;
+    const sigma = 1.9;
+    const kr = 6;
+    const kern = [];
+    for (let dy = -kr; dy <= kr; dy++) for (let dx = -kr; dx <= kr; dx++) kern.push([dx, dy, Math.exp(-(dx * dx + dy * dy) / (2 * sigma * sigma))]);
+    const energy = new Float32Array(total);
+    const bits = new Uint8Array(total);
+    const splat = (i, s) => {
+      const x = i % N, y = (i / N) | 0;
+      for (const [dx, dy, w] of kern) energy[((y + dy + N) % N) * N + ((x + dx + N) % N)] += s * w;
+    };
+    const tightest = () => { let b = -1, bv = -1e30; for (let i = 0; i < total; i++) if (bits[i] && energy[i] > bv) { bv = energy[i]; b = i; } return b; };
+    const largestVoid = () => { let b = -1, bv = 1e30; for (let i = 0; i < total; i++) if (!bits[i] && energy[i] < bv) { bv = energy[i]; b = i; } return b; };
+    // Initial binary pattern (~10% ones) relaxed by swapping tightest cluster -> largest void
+    let seed = 12345;
+    const rnd = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; };
+    const ones = Math.floor(total * 0.1);
+    let placed = 0;
+    while (placed < ones) { const i = Math.floor(rnd() * total); if (!bits[i]) { bits[i] = 1; splat(i, 1); placed++; } }
+    for (let it = 0; it < total; it++) {
+      const c = tightest(); bits[c] = 0; splat(c, -1);
+      const v = largestVoid();
+      if (v === c) { bits[c] = 1; splat(c, 1); break; }
+      bits[v] = 1; splat(v, 1);
+    }
+    const rank = new Float32Array(total);
+    const proto = bits.slice();
+    const protoE = energy.slice();
+    // Phase 1: rank existing ones by removing tightest clusters
+    let r = ones - 1;
+    while (r >= 0) { const c = tightest(); bits[c] = 0; splat(c, -1); rank[c] = r--; }
+    // Phase 2/3: restore prototype, then fill largest voids
+    bits.set(proto); energy.set(protoE);
+    for (let k = ones; k < total; k++) { const v = largestVoid(); bits[v] = 1; splat(v, 1); rank[v] = k; }
+    for (let i = 0; i < total; i++) rank[i] = (rank[i] + 0.5) / total;
+    return rank;
+  }
+  const tBn = performance.now();
+  const bnData = generateBlueNoise(64);
+  const bnTex = device.createTexture({ label: 'BlueNoise64', size: [64, 64], format: 'r32float', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+  device.queue.writeTexture({ texture: bnTex }, bnData, { bytesPerRow: 64 * 4 }, [64, 64]);
+  const bnView = bnTex.createView();
+  console.log(`[TURBO] Void-and-cluster blue noise 64x64 generated in ${(performance.now() - tBn).toFixed(1)}ms`);
 
   const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
   const isTouch = isIOS || window.matchMedia('(pointer: coarse)').matches;
@@ -309,8 +451,10 @@ async function main() {
     filterGlossy: 0.45,
     autoFps: true, // Auto-60fps motion governor
     motionScale: 1.0, // Checkerboard 50% shading stays at 100% native res -> ZERO resolution switch on start/stop!
+    vrsQuarter: false, // Variable-Rate Path Tracing: 1-in-4 periphery shading before ever dropping resolution
     denoise: true,
     realTimeSvgf: true, // BlackSpace / SVGF Real-Time Temporal Reprojection + 50% Checkerboard Shading!
+    rain: false, // Live rain drops on the real-time GPU water solver
     temporalValid: false,
     giCache: true, // World-Space 3D Radiance Cache + Unbiased Online GPU vMF Path Guiding
     volumetrics: true, // Physically-Based Solar God-Rays + Equiangular Fire Halos
@@ -371,6 +515,9 @@ async function main() {
           { binding: 6, resource: { buffer: accumBuf } },
           { binding: 7, resource: { buffer: gBufs[p] } },
           { binding: 8, resource: { buffer: cacheBuf } },
+          { binding: 9, resource: waterViewB },
+          { binding: 10, resource: { buffer: waterUniBuf } },
+          { binding: 11, resource: bnView },
         ],
       });
     }
@@ -635,6 +782,8 @@ async function main() {
     syncWasmParams();
     syncLevelUI();
     state.inMotionMode = false;
+    applyFogPreset(lvl);
+    syncWaterForLevel(lvl);
     invalidateGiCache();
     console.log(`[TURBO] Switched to L${lvl} (${meta.name}): ${triCount} tris -> ${bvhCount} nodes in ${(performance.now() - tStart).toFixed(1)}ms`);
     showToast(meta.toast);
@@ -732,11 +881,26 @@ async function main() {
     $('btn-auto-fps').textContent = `Auto 60 FPS: ${state.autoFps ? 'ON' : 'OFF'}`;
     resetAccum();
   });
+  function toggleRain() {
+    state.rain = !state.rain;
+    $('btn-rain').classList.toggle('active', state.rain);
+    $('btn-rain').textContent = `Rain on Water [R]: ${state.rain ? 'ON' : 'OFF'}`;
+    $('m-btn-rain').classList.toggle('active', state.rain);
+    if (!water.rect && state.rain) showToast('No water in this world — try Pools, Prism, Bath or Cathedral');
+  }
+  $('btn-rain').addEventListener('click', toggleRain);
+  $('m-btn-rain').addEventListener('click', toggleRain);
+  // Blender Principled Volume world fog controls
+  $('rng-fog').addEventListener('input', (e) => { fog.density = parseFloat(e.target.value); $('val-fog').textContent = fog.density.toFixed(3); writeEnvUniforms(); invalidateGiCache(); });
+  $('rng-fogg').addEventListener('input', (e) => { fog.g = parseFloat(e.target.value); $('val-fogg').textContent = fog.g.toFixed(2); writeEnvUniforms(); resetAccum(); });
+  $('rng-fogh').addEventListener('input', (e) => { fog.falloff = parseFloat(e.target.value); $('val-fogh').textContent = fog.falloff.toFixed(2); writeEnvUniforms(); invalidateGiCache(); });
+  applyFogPreset(state.level);
   $('btn-svgf').addEventListener('click', () => {
     state.realTimeSvgf = !state.realTimeSvgf;
     $('btn-svgf').classList.toggle('active', state.realTimeSvgf);
     $('btn-svgf').textContent = `SVGF Real-Time: ${state.realTimeSvgf ? 'ON' : 'OFF'}`;
-    state.motionScale = state.realTimeSvgf ? (isTouch ? 0.85 : 1.0) : (isTouch ? 0.62 : 0.72);
+    state.motionScale = state.realTimeSvgf ? 1.0 : (isTouch ? 0.62 : 0.72);
+    state.vrsQuarter = false;
     resetAccum();
   });
   $('btn-gi-cache').addEventListener('click', () => {
@@ -875,6 +1039,7 @@ async function main() {
     else if (e.code === 'KeyV') { $('btn-monoliths').click(); }
     else if (e.code === 'KeyN') { $('btn-denoise').click(); }
     else if (e.code === 'KeyF') { $('btn-fly').click(); }
+    else if (e.code === 'KeyR') { toggleRain(); }
     else if (e.code === 'KeyC') { state.crouch = !state.crouch; syncWasmParams(); resetAccum(); }
     else if (e.code === 'KeyT') {
       state.viewTransform = (state.viewTransform + 1) % VIEW_NAMES.length;
@@ -964,6 +1129,8 @@ async function main() {
         spp = Math.min(4, Math.max(1, targetSpp - state.sampleCount));
       } else if (state.inMotionMode) {
         spp = 1;
+      } else if (state.waterAlive) {
+        spp = 1;
       } else if (justSettled) {
         spp = Math.min(2, Math.max(1, state.maxSpp - state.sampleCount));
       } else if (state.sampleCount >= 40) {
@@ -1021,9 +1188,9 @@ async function main() {
 
       // Patch pad_u0 (bit0=GI OFF, bit1=Checkerboard Motion) and pad_u1 (Volumetric density) without touching WASM!
       const lvlMeta = LEVEL_META[state.level];
-      const modeBits = (state.giCache ? 0 : 1) | (cbMotion ? 2 : 0);
+      const modeBits = (state.giCache ? 0 : 1) | (cbMotion ? 2 : 0) | (cbMotion && state.vrsQuarter ? 4 : 0) | (state.waterAlive ? 8 : 0);
       turboFlagsF32[0] = modeBits;
-      turboFlagsF32[1] = state.volumetrics ? (lvlMeta.volDensity ?? 0.0) : 0.0;
+      turboFlagsF32[1] = state.volumetrics ? fog.density : 0.0;
       device.queue.writeBuffer(ptUniformBuf, 152, turboFlagsF32);
 
       // Decide SVGF temporal mode:
@@ -1096,6 +1263,56 @@ async function main() {
       enc.clearBuffer(cacheBuf, 0, cacheBuf.size);
       state.cacheDirty = false;
     }
+
+    // ---- Real-Time GPU Water Solver step (wading wakes + rain), runs only while the water is alive ----
+    if (traceRays && water.rect) {
+      const nowW = performance.now();
+      const px = curCam[0], pz = curCam[2];
+      const footY = curCam[1] - 1.70;
+      if (water.hasPrev) {
+        const d = Math.hypot(px - water.prevX, pz - water.prevZ);
+        if (d > 0.003 && d < 1.0 && footY < water.rect[4] + 0.05) {
+          addWaterImpulse(px, pz, 0.24, Math.min(0.014, 0.004 + d * 0.06));
+        }
+      }
+      water.prevX = px; water.prevZ = pz; water.hasPrev = true;
+      if (state.rain) {
+        const [x0, z0, x1, z1] = water.rect;
+        for (let k = 0; k < 3; k++) {
+          addWaterImpulse(x0 + Math.random() * (x1 - x0), z0 + Math.random() * (z1 - z0), 0.04 + Math.random() * 0.05, 0.0018 + Math.random() * 0.0024);
+        }
+      }
+      const alive = state.rain || (nowW - water.lastImpulseAt) < 4500;
+      const dtS = Math.min(0.05, Math.max(0.0, (nowW - (water.lastSimAt || nowW)) / 1000));
+      water.lastSimAt = nowW;
+      if (alive) {
+        const steps = Math.max(1, Math.min(3, Math.round(dtS * 60)));
+        const cellX = (water.rect[2] - water.rect[0]) / WATER_RES;
+        const cellZ = (water.rect[3] - water.rect[1]) / WATER_RES;
+        for (let s = 0; s < steps; s++) {
+          simU32[0] = WATER_RES;
+          simU32[1] = s === 0 ? water.impulses.length : 0;
+          simF32[2] = 0.988;   // damping per step
+          simF32[3] = 0.10;    // Courant^2 (stable <= 0.5)
+          simF32[4] = cellX;
+          simF32[5] = cellZ;
+          if (s === 0) {
+            for (let i = 0; i < water.impulses.length; i++) {
+              const im = water.impulses[i];
+              simF32[8 + i * 4] = im[0]; simF32[9 + i * 4] = im[1]; simF32[10 + i * 4] = im[2]; simF32[11 + i * 4] = im[3];
+            }
+          }
+          device.queue.writeBuffer(simUniBufs[s], 0, simScratch);
+          const ws = enc.beginComputePass();
+          ws.setPipeline(waterPipeline);
+          ws.setBindGroup(0, waterSimBGs[s]);
+          ws.dispatchWorkgroups(WATER_RES / 8, WATER_RES / 8, 1);
+          ws.end();
+          enc.copyTextureToTexture({ texture: waterTexA }, { texture: waterTexB }, [WATER_RES, WATER_RES]);
+        }
+      }
+      water.impulses.length = 0;
+    }
     const wgX = Math.ceil(rw / 8);
     const wgY = Math.ceil(rh / 8);
 
@@ -1157,18 +1374,22 @@ async function main() {
     const release = () => {
       const frameMs = performance.now() - lastGpuSubmitTime;
       if (wasMotion) releaseCooldownMs = Math.max(35, Math.min(90, releaseCooldownMs * 0.8 + frameMs * 2.0 * 0.2));
-      // Quantized Hysteresis Auto-60fps Governor: stays razor-sharp (70% / 85% / 100%) when SVGF Checkerboard is ON!
+      // Quantized Hysteresis Governor. With SVGF ON it first lowers the periphery SHADING RATE (VRS-PT),
+      // and only drops resolution as a last resort -> stays at native sharpness far more often!
       if (wasMotion && state.autoFps && (performance.now() - lastScaleStepAt) > 350) {
         const gpuMs = performance.now() - lastGpuSubmitTime;
         const targetMs = isTouch ? 18.0 : 15.0;
-        const ladder = state.realTimeSvgf ? [0.70, 0.85, 1.00] : [0.50, 0.62, 0.72];
-        let idx = ladder.findIndex((v) => Math.abs(v - state.motionScale) < 0.04);
-        if (idx < 0) idx = 1;
-        if (gpuMs > targetMs * 1.22 && idx > 0) {
-          state.motionScale = ladder[idx - 1];
-          lastScaleStepAt = performance.now();
-        } else if (gpuMs < targetMs * 0.68 && idx < ladder.length - 1) {
-          state.motionScale = ladder[idx + 1];
+        const ladder = state.realTimeSvgf
+          ? [[0.70, true], [0.85, true], [1.00, true], [1.00, false]]
+          : [[0.50, false], [0.62, false], [0.72, false]];
+        let idx = ladder.findIndex((v) => Math.abs(v[0] - state.motionScale) < 0.04 && v[1] === state.vrsQuarter);
+        if (idx < 0) idx = ladder.length - 1;
+        let next = idx;
+        if (gpuMs > targetMs * 1.22 && idx > 0) next = idx - 1;
+        else if (gpuMs < targetMs * 0.68 && idx < ladder.length - 1) next = idx + 1;
+        if (next !== idx) {
+          state.motionScale = ladder[next][0];
+          state.vrsQuarter = ladder[next][1];
           lastScaleStepAt = performance.now();
         }
       }
@@ -1198,6 +1419,20 @@ async function main() {
     const moveRes = extraWorld.active
       ? extraWorld.stepPlayer(dt, fwd, right, up, sprint, jump)
       : wasm.step_player(dt, fwd, right, up, sprint, jump);
+    // Living water: keep tracing progressively (1 SPP/frame so the surface animates smoothly) while
+    // static pixels keep converging via per-pixel selective accumulation — no full-frame motion mode.
+    const wasWaterAlive = !!state.waterAlive;
+    state.waterAlive = !!(water.rect && (state.rain || (now - water.lastImpulseAt) < 4500));
+    if (state.waterAlive && state.sampleCount >= state.maxSpp - 1) {
+      state.sampleCount = Math.max(1, state.maxSpp - 8);
+      state.needsDisplayRefresh = true;
+    }
+    // Water just settled: rewind the global counter so the (per-pixel counted) water pixels reconverge fully;
+    // already-converged static pixels are skipped by per-pixel adaptive sampling, so this costs almost nothing.
+    if (wasWaterAlive && !state.waterAlive && !state.inMotionMode) {
+      state.sampleCount = Math.min(state.sampleCount, 8);
+      state.needsDisplayRefresh = true;
+    }
     if (moveRes === 2) {
       resetAccum();
       showToast('NON-EUCLIDEAN THRESHOLD');
@@ -1220,7 +1455,7 @@ async function main() {
 
     if (now - lastHudUpdate > 180) {
       lastHudUpdate = now;
-      const tag = state.sampleCount >= state.maxSpp ? ' (IDLE)' : (state.inMotionMode ? ` (${Math.round(state.motionScale * 100)}%)` : '');
+      const tag = state.waterAlive && !state.inMotionMode ? ' (WATER LIVE)' : (state.sampleCount >= state.maxSpp ? ' (IDLE)' : (state.inMotionMode ? ` (${Math.round(state.motionScale * 100)}%${state.vrsQuarter ? ' VRS' : ''})` : ''));
       const dispBounces = state.maxBounces;
       $('hud-stats').textContent = `SPP: ${state.sampleCount}/${state.maxSpp}${tag} | FPS: ${Math.round(state.fpsSmooth)} | ${state.activeWidth}x${state.activeHeight} | BOUNCES: ${dispBounces} | 2P-DN: ${state.denoise ? 'ON' : 'OFF'}`;
       const lookStr = state.viewTransform === 0 ? ` — ${LOOK_NAMES[state.agxLook]}` : '';

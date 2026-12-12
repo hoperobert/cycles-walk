@@ -259,6 +259,7 @@
       <button class="m-btn" id="m-btn-view">View ↻</button>
     </div>
     <div class="m-row">
+      <button class="m-btn" id="m-btn-rain">Rain</button>
       <button class="m-btn" id="m-btn-panel">Turbo</button>
       <button class="m-btn" id="m-btn-hide">Hide</button>
     </div>
@@ -354,6 +355,25 @@
       <div class="btn-grid" style="margin-top:6px;margin-bottom:0">
         <button class="toggle-btn active" id="btn-denoise">2-Pass Denoise: ON</button>
         <button class="toggle-btn" id="btn-monoliths">BSDF Study [V]: OFF</button>
+      </div>
+      <div class="ctrl" style="margin-top:6px;margin-bottom:0">
+        <button class="toggle-btn" id="btn-rain">Rain on Water [R]: OFF</button>
+      </div>
+    </div>
+
+    <div>
+      <div class="sec-title">World Fog (Principled Volume)</div>
+      <div class="ctrl">
+        <div class="ctrl-head"><span>Density</span><span class="ctrl-val" id="val-fog">0.000</span></div>
+        <input type="range" id="rng-fog" min="0" max="0.05" step="0.001" value="0" />
+      </div>
+      <div class="ctrl">
+        <div class="ctrl-head"><span>Anisotropy</span><span class="ctrl-val" id="val-fogg">0.60</span></div>
+        <input type="range" id="rng-fogg" min="-0.5" max="0.9" step="0.05" value="0.6" />
+      </div>
+      <div class="ctrl">
+        <div class="ctrl-head"><span>Height Falloff (ground mist)</span><span class="ctrl-val" id="val-fogh">0.00</span></div>
+        <input type="range" id="rng-fogh" min="0" max="1.2" step="0.02" value="0" />
       </div>
     </div>
 

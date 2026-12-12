@@ -50,7 +50,7 @@ fn unpack_g(g: vec4<u32>) -> GSample {
     s.albedo = unpack4x8unorm(g.x).rgb;
     s.normal = vec3<f32>(nxy.x, nxy.y, nzd.x);
     s.depth = nzd.y;
-    s.demod = g.w;
+    s.demod = g.w & 1u;
     return s;
 }
 

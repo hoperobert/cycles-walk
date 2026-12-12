@@ -136,6 +136,24 @@ struct Uniforms {
 // (65536 slots x 10 u32 = 2.62 MB; 8th storage buffer = exact WebGPU baseline limit!)
 @group(0) @binding(8) var<storage, read_write> cache_buf: array<atomic<u32>>;
 
+// Real-time GPU water solver output (h, h_prev, dh/dx, dh/dz) — sampled textures don't count toward the 8 storage-buffer limit!
+struct WaterUniforms {
+    rect: vec4<f32>,    // (x_min, z_min, x_max, z_max) of the simulated water surface
+    surf_y: f32,
+    enabled: f32,
+    res: f32,
+    sigma_scale: f32,   // Beer-Lambert absorption scale (per metre)
+    // Blender Principled Volume world fog
+    fog_color: vec3<f32>,  // scattering albedo colour (sigma_s = density * color, sigma_t = density)
+    fog_g: f32,            // Henyey-Greenstein anisotropy
+    fog_falloff: f32,      // exponential height falloff (per metre) -> ground mist; 0 = homogeneous
+    fog_base_y: f32,       // height below which density is constant
+    fog_domain: f32,       // volume domain size (metres) -> bounds optical depth like a Blender fog cube
+    fog_pad: f32,
+}
+@group(0) @binding(9) var water_tex: texture_2d<f32>;
+@group(0) @binding(10) var<uniform> wu: WaterUniforms;
+
 // ============================================================================
 // Ultra-Fast PCG32 + Blender 5.3 Owen-Scrambled 2D Sobol QMC (Sobol-Burley!)
 // ============================================================================
@@ -182,6 +200,25 @@ fn sobol_2d(sample_idx: u32, seed_x: u32, seed_y: u32) -> vec2<f32> {
 }
 
 // ============================================================================
+// Spatiotemporal Blue-Noise QMC (visible-noise reduction AT THE SOURCE, not denoising):
+//   One shared Owen-scrambled Sobol sequence per dimension, toroidally shifted per pixel by a
+//   64x64 void-and-cluster blue-noise mask (generated at startup). Neighbouring pixels then get
+//   maximally DIFFERENT samples, so the Monte Carlo error is pushed into high spatial frequencies
+//   (invisible to the eye and trivially removed by any low-pass), and an R2 temporal rotation
+//   makes successive real-time frames use fresh, low-discrepancy samples.
+// ============================================================================
+@group(0) @binding(11) var bn_tex: texture_2d<f32>;
+
+fn bn_val(p: vec2<u32>, off: vec2<u32>) -> f32 {
+    return textureLoad(bn_tex, vec2<i32>((p + off) & vec2<u32>(63u)), 0).r;
+}
+
+fn qmc_bn(idx: u32, seed_x: u32, seed_y: u32, p: vec2<u32>, off_a: vec2<u32>, off_b: vec2<u32>, rot: vec2<f32>) -> vec2<f32> {
+    let s = sobol_2d(idx, seed_x, seed_y);
+    return fract(s + vec2<f32>(bn_val(p, off_a), bn_val(p, off_b)) + rot);
+}
+
+// ============================================================================
 // Unified World-Space 3D Hash Grid (65536 cells, 40cm, 10 x atomic<u32>/slot):
 //   [0] tag             [1..3] sum_r, sum_g, sum_b (FP 512)   [4] rad_count
 //   [5..7] guide_x/y/z  [8] guide_w (luma weight sum)         [9] guide_count
@@ -190,7 +227,7 @@ fn sobol_2d(sample_idx: u32, seed_x: u32, seed_y: u32) -> vec2<f32> {
 // ============================================================================
 const CACHE_SLOTS: u32 = 65536u;
 const CACHE_MASK: u32 = 65535u;
-const CACHE_STRIDE: u32 = 10u;
+const CACHE_STRIDE: u32 = 12u; // [10] = lights-tried bitmask, [11] = lights-seen-unoccluded bitmask
 const CACHE_VOXEL_INV: f32 = 4.0; // 0.25m high-precision voxel resolution (zero overhang straddling!)
 const CACHE_FP: f32 = 512.0;
 const CACHE_MAX_SAMPLES: u32 = 1024u;
@@ -389,6 +426,65 @@ fn fast_fbm2(p: vec3<f32>) -> f32 {
 // ============================================================================
 // Procedural Materials (Full fidelity on bounce 0, ultra-fast LOD on bounce >= 1!)
 // ============================================================================
+
+// Analytic multi-octave wind-wave height field h(x,z) = sum A_i sin(k_i.d_i.p + phi_i)
+// Returns (dh/dx, dh/dz, laplacian(h), variance(laplacian)) for normals & caustic focusing.
+fn water_wave_field(p: vec2<f32>, octaves: u32) -> vec4<f32> {
+    let lambdas = array<f32, 6>(1.90, 1.13, 0.71, 0.46, 0.29, 0.18);
+    let angs = array<f32, 6>(0.30, 1.95, 3.40, 4.62, 2.55, 5.48);
+    let phs = array<f32, 6>(0.0, 1.7, 4.1, 2.6, 5.3, 0.9);
+    let slopes = array<f32, 6>(0.020, 0.018, 0.016, 0.013, 0.011, 0.009);
+    var g = vec2<f32>(0.0);
+    var lap = 0.0;
+    var var_l = 0.0;
+    for (var i = 0u; i < octaves; i = i + 1u) {
+        let k = TWO_PI / lambdas[i];
+        let d = vec2<f32>(cos(angs[i]), sin(angs[i]));
+        let ph = k * dot(d, p) + phs[i];
+        let s = slopes[i];
+        g += d * (s * cos(ph));
+        lap += -s * k * sin(ph);
+        var_l += 0.5 * (s * k) * (s * k);
+    }
+    return vec4<f32>(g, lap, var_l);
+}
+
+fn water_sim_uv(pos: vec3<f32>) -> vec2<f32> {
+    return (vec2<f32>(pos.x, pos.z) - wu.rect.xy) / max(wu.rect.zw - wu.rect.xy, vec2<f32>(1e-3));
+}
+
+// Bilinear slope from the live GPU water solver (zero outside the simulated rectangle)
+fn water_sim_slope(pos: vec3<f32>) -> vec2<f32> {
+    if (wu.enabled < 0.5) { return vec2<f32>(0.0); }
+    let uv = water_sim_uv(pos);
+    if (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0))) { return vec2<f32>(0.0); }
+    let n = wu.res;
+    let f = uv * n - 0.5;
+    let i0 = vec2<i32>(floor(f));
+    let t = fract(f);
+    let mx = i32(n) - 1;
+    let a = textureLoad(water_tex, clamp(i0, vec2<i32>(0), vec2<i32>(mx)), 0).zw;
+    let b = textureLoad(water_tex, clamp(i0 + vec2<i32>(1, 0), vec2<i32>(0), vec2<i32>(mx)), 0).zw;
+    let c = textureLoad(water_tex, clamp(i0 + vec2<i32>(0, 1), vec2<i32>(0), vec2<i32>(mx)), 0).zw;
+    let d = textureLoad(water_tex, clamp(i0 + vec2<i32>(1, 1), vec2<i32>(0), vec2<i32>(mx)), 0).zw;
+    return mix(mix(a, b, t.x), mix(c, d, t.x), t.y);
+}
+
+// Laplacian of the live solver height (world units) for caustic focusing
+fn water_sim_laplacian(pos: vec3<f32>) -> f32 {
+    if (wu.enabled < 0.5) { return 0.0; }
+    let uv = water_sim_uv(pos);
+    if (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0))) { return 0.0; }
+    let mx = i32(wu.res) - 1;
+    let ci = clamp(vec2<i32>(uv * wu.res), vec2<i32>(0), vec2<i32>(mx));
+    let h = textureLoad(water_tex, ci, 0).r;
+    let he = textureLoad(water_tex, clamp(ci + vec2<i32>(1, 0), vec2<i32>(0), vec2<i32>(mx)), 0).r;
+    let hw = textureLoad(water_tex, clamp(ci - vec2<i32>(1, 0), vec2<i32>(0), vec2<i32>(mx)), 0).r;
+    let hs = textureLoad(water_tex, clamp(ci + vec2<i32>(0, 1), vec2<i32>(0), vec2<i32>(mx)), 0).r;
+    let hn = textureLoad(water_tex, clamp(ci - vec2<i32>(0, 1), vec2<i32>(0), vec2<i32>(mx)), 0).r;
+    let cell = (wu.rect.zw - wu.rect.xy) / wu.res;
+    return (he + hw - 2.0 * h) / (cell.x * cell.x) + (hs + hn - 2.0 * h) / (cell.y * cell.y);
+}
 struct SurfaceEval {
     base_color: vec3<f32>,
     roughness: f32,
@@ -405,8 +501,8 @@ fn eval_procedural_surface(mat: Material, pos: vec3<f32>, ng: vec3<f32>, bounce:
     if (pt == 0u) {
         return out;
     }
-    // Deep GI bounce LOD: bounce >= 2 skips all expensive micro-noise (except 3-op checkered marble)
-    if (bounce >= 2u && pt != 12u) {
+    // Deep GI bounce LOD: bounce >= 2 skips all expensive micro-noise (except 3-op checkered marble & water)
+    if (bounce >= 2u && pt != 12u && pt != 10u) {
         return out;
     }
     // Bounce 1 LOD: skip expensive multi-octave patina noise on secondary diffuse/glossy bounces,
@@ -557,10 +653,14 @@ fn eval_procedural_surface(mat: Material, pos: vec3<f32>, ng: vec3<f32>, bounce:
     }
 
     if (pt == 10u) {
-        // Poolrooms Gently Rippling Clear Water Surface
-        let w1 = cos(pos.x * 4.2 + pos.z * 2.3) * 0.5 + cos(pos.x * 7.8 - pos.z * 5.1) * 0.3;
-        let w2 = cos(pos.z * 4.8 - pos.x * 1.9) * 0.5 + cos(pos.z * 8.1 + pos.x * 4.4) * 0.3;
-        out.normal = normalize(ng + tangent * (w1 * 0.018) + bitangent * (w2 * 0.018));
+        // Physically-layered water surface: multi-octave directional wind waves (analytic)
+        // + live GPU height-field solver ripples (wading, rain, splashes).
+        let oct = select(3u, 6u, bounce == 0u);
+        let wf = water_wave_field(vec2<f32>(pos.x, pos.z), oct);
+        let sim = water_sim_slope(pos);
+        let gx = wf.x + sim.x;
+        let gz = wf.y + sim.y;
+        out.normal = normalize(ng + tangent * (-gx) * sign(ng.y + 1e-4) + bitangent * (-gz) * sign(ng.y + 1e-4));
         return out;
     }
 
@@ -1207,6 +1307,26 @@ fn eval_single_light(L: Light, mat: Material, surf: SurfaceEval, hit: Hit, wo: v
     return vec3<f32>(0.0);
 }
 
+fn light_vis_factor(i: u32, tried: u32, seen: u32) -> f32 {
+    if (i >= 32u) { return 1.0; }
+    let b = 1u << i;
+    return select(1.0, 0.08, (tried & b) != 0u && (seen & b) == 0u);
+}
+
+fn record_light_vis(slot: u32, i: u32, c: vec3<f32>) {
+    if (slot == 0xFFFFFFFFu || i >= 32u) { return; }
+    let b = 1u << i;
+    let base = slot * CACHE_STRIDE;
+    atomicOr(&cache_buf[base + 10u], b);
+    if (max(c.x, max(c.y, c.z)) > 0.0) { atomicOr(&cache_buf[base + 11u], b); }
+}
+
+fn uw_light_att(L: Light, uw_depth: f32, uw_sigma: vec3<f32>) -> vec3<f32> {
+    // Lights above the water reach an underwater point through the surface: absorption + ~3% Fresnel loss
+    if (uw_depth <= 0.0 || L.position.y <= wu.surf_y) { return vec3<f32>(1.0); }
+    return exp(-uw_sigma * (uw_depth * 1.25)) * 0.97;
+}
+
 fn sample_direct_lighting_turbo(
     mat: Material,
     surf: SurfaceEval,
@@ -1214,11 +1334,14 @@ fn sample_direct_lighting_turbo(
     wo: vec3<f32>,
     bounce: u32,
     qmc_sun: vec2<f32>,
+    uw_depth: f32,          // > 0 when shading an underwater point (metres below the water surface)
+    uw_sigma: vec3<f32>,    // Beer-Lambert absorption coefficient of the water (per metre)
     seed: ptr<function, u32>,
 ) -> vec3<f32> {
     if (mat.transmission_weight >= 0.88 && surf.roughness < 0.05) { return vec3<f32>(0.0); }
     var Lo = vec3<f32>(0.0);
     let ro = hit.pos + hit.ng * (EPS * 2.5);
+    let underwater = uw_depth > 0.0;
 
     // 1. Sun Disk NEE (with QMC on bounce 0)
     if ((u.light_mask & 1u) != 0u && u.sun_strength > 0.0) {
@@ -1227,18 +1350,69 @@ fn sample_direct_lighting_turbo(
         let cos_theta = mix(u.sun_cos_half_angle, 1.0, u1);
         let sin_theta = sqrt(max(0.0, 1.0 - cos_theta * cos_theta));
         let phi = TWO_PI * u2;
-        let wi = normalize(build_onb(u.sun_dir) * vec3<f32>(sin_theta * cos(phi), sin_theta * sin(phi), cos_theta));
+        var wi = normalize(build_onb(u.sun_dir) * vec3<f32>(sin_theta * cos(phi), sin_theta * sin(phi), cos_theta));
+        var sun_scale = 1.0;
+        var sun_tint = vec3<f32>(1.0);
+        let wi_air = wi;
+        var uw_q = ro;
+        var uw_path = 0.0;
+        if (underwater) {
+            // Refracted sunlight under water: Snell-bent direction, Fresnel transmission,
+            // Beer-Lambert absorption along the slanted path, and curvature-focused CAUSTICS
+            // (intensity = 1/|det J| of the refraction map, from the wave-surface Laplacian).
+            let eta = 1.0 / 1.333;
+            let d_in = refract(-wi, vec3<f32>(0.0, 1.0, 0.0), eta);
+            let up = select(-d_in, wi, dot(d_in, d_in) < 1e-6);
+            let path = uw_depth / max(up.y, 0.08);
+            let q = ro + up * path;
+            let wf = water_wave_field(vec2<f32>(q.x, q.z), 6u);
+            let lap = wf.z + water_sim_laplacian(q);
+            let focus_k = path * (1.0 - eta);
+            var caus = 1.0 / max(abs(1.0 + focus_k * lap), 0.22);
+            caus /= (1.0 + focus_k * focus_k * wf.w);   // energy normalisation (mean caustic = 1)
+            caus = clamp(caus, 0.0, 4.5);
+            let ft = 1.0 - fresnel_dielectric_cos(max(wi.y, 0.02), 1.333);
+            sun_scale = caus * ft;
+            sun_tint = exp(-uw_sigma * path);
+            wi = up;
+            uw_q = q;
+            uw_path = path;
+        }
         let ndotl = dot(surf.normal, wi);
-        if (ndotl > 0.0 && dot(hit.ng, wi) > 0.0 && !trace_occluded(ro, wi, 1e20)) {
+        // Two-segment shadow ray when underwater: refracted leg to the surface, then the sun direction in air
+        var occluded = false;
+        if (ndotl > 0.0 && dot(hit.ng, wi) > 0.0) {
+            if (underwater) {
+                occluded = trace_occluded(ro, wi, uw_path) || trace_occluded(uw_q + wi_air * 0.01, wi_air, 1e20);
+            } else {
+                occluded = trace_occluded(ro, wi, 1e20);
+            }
+        }
+        if (ndotl > 0.0 && dot(hit.ng, wi) > 0.0 && !occluded) {
             let eval = eval_principled_bsdf(mat, surf, wo, wi);
             let solid_angle = TWO_PI * (1.0 - u.sun_cos_half_angle);
             let pdf_light = 1.0 / max(solid_angle, 1e-6);
             let mis_w = power_heuristic(pdf_light, eval.pdf);
-            Lo += eval.f * (u.sun_color * (u.sun_strength * u.sky_strength / max(solid_angle, 1e-6))) * (ndotl * mis_w / pdf_light);
+            Lo += eval.f * (u.sun_color * sun_tint * (sun_scale * u.sun_strength * u.sky_strength / max(solid_angle, 1e-6))) * (ndotl * mis_w / pdf_light)
+                * exp(-fog_tau(ro, wi_air, wu.fog_domain, max(u.pad_u1, 0.0)));
         }
     }
 
     if (u.num_lights == 0u) { return Lo; }
+
+    // Learned per-voxel light visibility (world hash grid): lights that were tried from this 25cm
+    // voxel but NEVER seen unoccluded get their RIS target weight cut to 8% (never 0 -> unbiased).
+    // Shadow rays stop being wasted on torches behind walls -> far less direct-light noise.
+    var vis_slot = 0xFFFFFFFFu;
+    var vis_tried = 0u;
+    var vis_seen = 0u;
+    if (u.num_lights > 1u) {
+        vis_slot = cache_find_or_alloc(hit.pos, hit.ng);
+        if (vis_slot != 0xFFFFFFFFu) {
+            vis_tried = atomicLoad(&cache_buf[vis_slot * CACHE_STRIDE + 10u]);
+            vis_seen = atomicLoad(&cache_buf[vis_slot * CACHE_STRIDE + 11u]);
+        }
+    }
 
     if (bounce == 0u) {
         // Bounce 0: Deterministic Dominant Light (ZERO flicker while walking/turning!) + Unbiased RIS over remaining lights!
@@ -1247,17 +1421,19 @@ fn sample_direct_lighting_turbo(
         for (var i = 0u; i < u.num_lights; i = i + 1u) {
             let L = lights[i];
             if ((L.group_mask & u.light_mask) == 0u) { continue; }
-            let w_i = estimate_light_weight(L, surf.normal, hit.ng, ro);
+            let w_i = estimate_light_weight(L, surf.normal, hit.ng, ro) * light_vis_factor(i, vis_tried, vis_seen);
             if (w_i > best_w) {
                 best_w = w_i;
                 best_i = i;
             }
         }
         if (best_i != 0xFFFFFFFFu && best_w > 0.008) {
-            Lo += eval_single_light(lights[best_i], mat, surf, hit, wo, ro, seed);
+            let c_best = eval_single_light(lights[best_i], mat, surf, hit, wo, ro, seed);
+            record_light_vis(vis_slot, best_i, c_best);
+            Lo += c_best * uw_light_att(lights[best_i], uw_depth, uw_sigma);
         }
 
-        // Unbiased Secondary RIS over all OTHER lights (isotropic PCG hash -> zero diagonal striping!)
+        // Unbiased Secondary RIS over all OTHER lights (visibility-learned target weights)
         var sum_w = 0.0;
         var chosen_w = 0.0;
         var chosen_i = 0xFFFFFFFFu;
@@ -1265,8 +1441,8 @@ fn sample_direct_lighting_turbo(
             if (i == best_i) { continue; }
             let L = lights[i];
             if ((L.group_mask & u.light_mask) == 0u) { continue; }
-            let w_i = estimate_light_weight(L, surf.normal, hit.ng, ro);
-            if (w_i > 0.010) {
+            let w_i = estimate_light_weight(L, surf.normal, hit.ng, ro) * light_vis_factor(i, vis_tried, vis_seen);
+            if (w_i > 0.0008) {
                 sum_w += w_i;
                 if (rand_f32(seed) * sum_w < w_i) {
                     chosen_i = i;
@@ -1275,21 +1451,23 @@ fn sample_direct_lighting_turbo(
             }
         }
         if (chosen_i != 0xFFFFFFFFu && chosen_w > 1e-6) {
-            let ris_weight = min(sum_w / chosen_w, 16.0);
-            Lo += eval_single_light(lights[chosen_i], mat, surf, hit, wo, ro, seed) * ris_weight;
+            let ris_weight = min(sum_w / chosen_w, 64.0);
+            let c_ris = eval_single_light(lights[chosen_i], mat, surf, hit, wo, ro, seed);
+            record_light_vis(vis_slot, chosen_i, c_ris);
+            Lo += c_ris * ris_weight * uw_light_att(lights[chosen_i], uw_depth, uw_sigma);
         }
         return Lo;
     }
 
-    // Bounce >= 1: Unbiased Single-shadow-ray Weighted Reservoir Importance Sampling (RIS)
+    // Bounce >= 1: Unbiased Single-shadow-ray RIS with visibility-learned target weights
     var sum_w = 0.0;
     var chosen_w = 0.0;
     var chosen_i = 0xFFFFFFFFu;
     for (var i = 0u; i < u.num_lights; i = i + 1u) {
         let L = lights[i];
         if ((L.group_mask & u.light_mask) == 0u) { continue; }
-        let w_i = estimate_light_weight(L, surf.normal, hit.ng, ro);
-        if (w_i > 0.005) {
+        let w_i = estimate_light_weight(L, surf.normal, hit.ng, ro) * light_vis_factor(i, vis_tried, vis_seen);
+        if (w_i > 0.0004) {
             sum_w += w_i;
             if (rand_f32(seed) * sum_w < w_i) {
                 chosen_i = i;
@@ -1298,8 +1476,10 @@ fn sample_direct_lighting_turbo(
         }
     }
     if (chosen_i != 0xFFFFFFFFu && chosen_w > 1e-6) {
-        let ris_weight = min(sum_w / chosen_w, 16.0);
-        Lo += eval_single_light(lights[chosen_i], mat, surf, hit, wo, ro, seed) * ris_weight;
+        let ris_weight = min(sum_w / chosen_w, 64.0);
+        let c_ris = eval_single_light(lights[chosen_i], mat, surf, hit, wo, ro, seed);
+        record_light_vis(vis_slot, chosen_i, c_ris);
+        Lo += c_ris * ris_weight * uw_light_att(lights[chosen_i], uw_depth, uw_sigma);
     }
     return Lo;
 }
@@ -1323,6 +1503,49 @@ fn hg_phase(cos_theta: f32, g: f32) -> f32 {
     return (1.0 - g2) / (4.0 * PI * denom * sqrt(denom));
 }
 
+// ---- Blender Principled Volume world fog: exponential height-gradient density with ANALYTIC optical depth ----
+fn fog_rho(p: vec3<f32>, rho0: f32) -> f32 {
+    return rho0 * exp(-wu.fog_falloff * max(p.y - wu.fog_base_y, 0.0));
+}
+
+fn fog_expo(h: f32, dy: f32, len: f32, rho0: f32, k: f32) -> f32 {
+    let a = k * dy * len;
+    let base = rho0 * exp(-k * max(h, 0.0));
+    return select(base * (1.0 - exp(-a)) / (k * dy), base * len, abs(a) < 1e-3);
+}
+
+// Exact optical depth tau = integral of density along o + d*s, s in [0, t] (constant below base_y, exponential above)
+fn fog_tau(o: vec3<f32>, d: vec3<f32>, t: f32, rho0: f32) -> f32 {
+    if (rho0 <= 0.0 || t <= 0.0) { return 0.0; }
+    let k = wu.fog_falloff;
+    if (k < 1e-4) { return rho0 * t; }
+    let h0 = o.y - wu.fog_base_y;
+    let dy = d.y;
+    if (h0 <= 0.0) {
+        if (dy <= 0.0) { return rho0 * t; }
+        let tc = min(-h0 / dy, t);
+        return rho0 * tc + select(0.0, fog_expo(0.0, dy, t - tc, rho0, k), t > tc);
+    }
+    if (dy < 0.0) {
+        let tc = h0 / (-dy);
+        if (tc < t) { return fog_expo(h0, dy, tc, rho0, k) + rho0 * (t - tc); }
+    }
+    return fog_expo(h0, dy, t, rho0, k);
+}
+
+// Importance-sample the Henyey-Greenstein phase function around propagation direction `w`
+fn sample_hg(w: vec3<f32>, g: f32, u1: f32, u2: f32) -> vec3<f32> {
+    var c = 1.0 - 2.0 * u1;
+    if (abs(g) > 1e-3) {
+        let s = (1.0 - g * g) / (1.0 - g + 2.0 * g * u1);
+        c = (1.0 + g * g - s * s) / (2.0 * g);
+    }
+    c = clamp(c, -1.0, 1.0);
+    let st = sqrt(max(0.0, 1.0 - c * c));
+    let phi = TWO_PI * u2;
+    return normalize(build_onb(w) * vec3<f32>(st * cos(phi), st * sin(phi), c));
+}
+
 fn eval_volumetric_inscatter(
     ro: vec3<f32>,
     rd: vec3<f32>,
@@ -1333,7 +1556,9 @@ fn eval_volumetric_inscatter(
     seed: ptr<function, u32>,
 ) -> vec3<f32> {
     if (vol_density <= 0.0004 || t_hit <= 0.25) { return vec3<f32>(0.0); }
-    let t_seg = min(t_hit, 28.0);
+    let t_seg = min(t_hit, max(wu.fog_domain, 4.0));
+    let g = wu.fog_g;
+    let albedo = wu.fog_color;
     var vol = vec3<f32>(0.0);
     let do_sun = (u.light_mask & 1u) != 0u && u.sun_strength > 0.05;
     let do_pt = u.num_lights > 0u && vol_density >= 0.004;
@@ -1352,20 +1577,46 @@ fn eval_volumetric_inscatter(
         w_pt = 2.0;
     }
 
-    // 1. Solar Volumetric God-Rays (1 stratified shadow ray, Henyey-Greenstein Mie forward scattering!)
+    // Shared stratified scatter distance along the camera ray
+    let t_v = qmc_vol.x * t_seg;
+    let p_v = ro + rd * t_v;
+    let rho_v = fog_rho(p_v, vol_density);
+    let t_cam = exp(-fog_tau(ro, rd, t_v, vol_density));
+
+    // 1. Solar god-rays: sigma_s * phase * sun irradiance * visibility * transmittance(sun -> p -> eye)
     if (take_sun) {
-        let t_v = qmc_vol.x * t_seg;
-        let p_v = ro + rd * t_v;
         if (!trace_occluded(p_v, u.sun_dir, 1e20)) {
-            let phase = hg_phase(dot(rd, u.sun_dir), 0.62);
-            let trans = exp(-vol_density * t_v);
-            let sun_in = u.sun_color * (u.sun_strength * u.sky_strength * 0.52 * vol_density * phase * trans * t_seg);
-            vol += min(sun_in, vec3<f32>(1.4)) * w_sun;
+            let phase = hg_phase(dot(rd, u.sun_dir), g);
+            let t_sun = exp(-fog_tau(p_v, u.sun_dir, wu.fog_domain, vol_density));
+            let e_sun = u.sun_color * (u.sun_strength * u.sky_strength);
+            let sun_in = e_sun * albedo * (rho_v * phase * t_cam * t_sun * t_seg);
+            vol += min(sun_in, vec3<f32>(6.0)) * w_sun;
         }
     }
 
-    // 2. Kulla & Fajardo (2012) Equiangular Volumetric Halo for Dominant Point Light / Fire Cauldron!
-    //    During fast real-time motion, skip point-light volume when bright sun is already active (1 vol ray total!)
+    // 2. Ambient fog light (sky + every lit surface): one HG phase-sampled ray, radiance read from the
+    //    world-space radiance cache where it lands -> fog in shadow is softly lit instead of black.
+    if (!fast_motion || rand_f32(seed) < 0.5) {
+        let w_amb = select(1.0, 2.0, fast_motion);
+        let wi = sample_hg(rd, g, rand_f32(seed), rand_f32(seed));
+        let ah = trace_scene(p_v, wi, 1e20);
+        var l_in = vec3<f32>(0.0);
+        if (ah.mat_id == 0xFFFFFFFFu) {
+            l_in = eval_nishita_sky(wi, false) * exp(-fog_tau(p_v, wi, wu.fog_domain, vol_density));
+        } else {
+            let am = materials[ah.mat_id];
+            if (am.emission_strength > 0.0) {
+                l_in = am.emission_color * (am.emission_strength * 0.25);
+            } else {
+                let cq = cache_lookup_exact(ah.pos, ah.ng, 8u);
+                if (cq.found) { l_in = cq.rad; }
+            }
+            l_in *= exp(-fog_tau(p_v, wi, ah.t, vol_density));
+        }
+        vol += min(albedo * l_in * (rho_v * t_cam * t_seg), vec3<f32>(4.0)) * w_amb;
+    }
+
+    // 3. Kulla & Fajardo (2012) Equiangular halo for the dominant point light / fire
     if (take_pt) {
         var best_l = 0xFFFFFFFFu;
         var best_score = 0.0;
@@ -1401,10 +1652,10 @@ fn eval_volumetric_inscatter(
                 let wi = to_l / max(dist, 1e-5);
                 if (dist > 0.15 && !trace_occluded(p_eq, wi, dist - 0.12)) {
                     let pdf_eq = D / (dtheta * (D * D + (t_eq - delta) * (t_eq - delta)));
-                    let phase = hg_phase(dot(rd, wi), 0.48);
-                    let trans = exp(-vol_density * t_eq);
-                    let pt_in = L.color * (L.power / (4.0 * PI * max(dist2, 0.22))) * (vol_density * phase * trans / max(pdf_eq, 1e-4));
-                    vol += min(pt_in, vec3<f32>(1.2)) * w_pt;
+                    let phase = hg_phase(dot(rd, wi), g);
+                    let trans = exp(-fog_tau(ro, rd, t_eq, vol_density) - fog_tau(p_eq, wi, dist, vol_density));
+                    let pt_in = L.color * albedo * (L.power / (4.0 * PI * max(dist2, 0.22))) * (fog_rho(p_eq, vol_density) * phase * trans / max(pdf_eq, 1e-4));
+                    vol += min(pt_in, vec3<f32>(6.0)) * w_pt;
                 }
             }
         }
@@ -1423,8 +1674,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let spp = max(u.samples_per_frame, 1u);
     let prev_n = select(0u, u.sample_count - spp, u.sample_count > spp);
 
+    // Per-Pixel Selective Accumulation: gbuf.w = bit0 demod | bit1 touched-live-water | bits8.. per-pixel sample count.
+    // Pixels whose light path touched animating water keep a short rolling window; every other pixel keeps
+    // converging with its own exact 1/N weight -> static walls stay clean while only the water stays alive.
+    let water_dyn = (u32(max(u.pad_u0, 0.0) + 0.5) & 8u) != 0u;
+    let g_prev_w = gbuf[px_idx].w;
+    let n_acc = select(0u, g_prev_w >> 8u, u.sample_count > spp);
+    let px_dyn = (g_prev_w & 2u) != 0u;
+    let allow_skip = !(water_dyn && px_dyn);
+
     // Deterministic Sky Early-Skip: pure sky pixels converge after 4 AA samples (saves 30-40% rays in open worlds!)
-    if (u.adaptive_threshold > 0.0 && prev_n >= 4u && u.aperture_radius <= 1e-5) {
+    if (allow_skip && u.adaptive_threshold > 0.0 && n_acc >= 4u && u.aperture_radius <= 1e-5) {
         let g_depth = unpack2x16float(gbuf[px_idx].z).y;
         if (g_depth >= 99.0) {
             let prev = accum_buf[px_idx];
@@ -1434,13 +1694,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    // 1:1 Cycles Adaptive Sampling (Noise Threshold via accum_buf.a, 32-SPP floor for dark shadowed walls!)
-    if (u.adaptive_threshold > 0.0 && prev_n >= 16u) {
+    // 1:1 Cycles Adaptive Sampling (Noise Threshold via accum_buf.a, per-pixel sample count, 32-SPP floor)
+    if (allow_skip && u.adaptive_threshold > 0.0 && n_acc >= 16u) {
         let prev = accum_buf[px_idx];
         let mean_l = dot(prev.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
-        if (mean_l > 0.05 || prev_n >= 32u) {
+        if (mean_l > 0.05 || n_acc >= 32u) {
             let var_l = max(prev.a - mean_l * mean_l, 0.0);
-            let rel_err = sqrt(var_l / f32(prev_n)) / (mean_l + 0.08);
+            let rel_err = sqrt(var_l / f32(n_acc)) / (mean_l + 0.08);
             if (rel_err < u.adaptive_threshold) { return; }
         }
     }
@@ -1468,7 +1728,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let fov_aspect = f32(u.width) / max(f32(u.height), 1.0);
     let fov_r = length(vec2<f32>(fov_d.x * min(fov_aspect, 1.0), fov_d.y * min(1.0 / fov_aspect, 1.0)));
     let in_fovea = fov_r < 0.17;
-    if (cb_motion && !in_fovea && (((gid.x + gid.y + u.frame_index) & 1u) != 0u)) {
+    // Variable-Rate Path Tracing (VRS-PT): when the FPS governor needs more headroom it lowers the
+    // SHADING RATE in the far periphery to 1-in-4 pixels (rotating diagonal pattern that covers every
+    // pixel once per 4 frames) instead of lowering resolution -> edges & textures stay at native res!
+    let vrs_quarter = (mode_bits & 4u) != 0u;
+    let half_skip = ((gid.x + gid.y + u.frame_index) & 1u) != 0u;
+    var cb_skip = half_skip;
+    if (vrs_quarter && fov_r > 0.32) {
+        cb_skip = ((gid.x + 2u * gid.y + u.frame_index) & 3u) != 0u;
+    }
+    if (cb_motion && !in_fovea && cb_skip) {
         let ndc_x = ((f32(gid.x) + 0.5) / f32(u.width)) * 2.0 - 1.0;
         let ndc_y = 1.0 - ((f32(gid.y) + 0.5) / f32(u.height)) * 2.0;
         let ro = u.cam_pos;
@@ -1489,14 +1758,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let is_diff = mat.metallic < 0.4 && mat.transmission_weight < 0.4 && mat.emission_strength <= 0.0 && surf.roughness > 0.16;
             dem = select(0u, 1u, is_diff);
         }
-        accum_buf[px_idx] = vec4<f32>(0.0, 0.0, 0.0, -1.0); // Sentinel: temporal pass reconstructs from reprojected history!
-        gbuf[px_idx] = vec4<u32>(
-            pack4x8unorm(vec4<f32>(alb, 1.0)),
-            pack2x16float(vec2<f32>(nrm.x, nrm.y)),
-            pack2x16float(vec2<f32>(nrm.z, dep)),
-            dem,
-        );
-        return;
+        // Material-aware VRS: glossy/specular/glass pixels never drop below half-rate (no sparkle on polished floors)
+        if (half_skip || dem != 0u) {
+            accum_buf[px_idx] = vec4<f32>(0.0, 0.0, 0.0, -1.0); // Sentinel: temporal pass reconstructs from reprojected history!
+            gbuf[px_idx] = vec4<u32>(
+                pack4x8unorm(vec4<f32>(alb, 1.0)),
+                pack2x16float(vec2<f32>(nrm.x, nrm.y)),
+                pack2x16float(vec2<f32>(nrm.z, dep)),
+                dem,
+            );
+            return;
+        }
     }
 
     var sample_radiance = vec3<f32>(0.0);
@@ -1505,10 +1777,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var first_normal = vec3<f32>(0.0, 1.0, 0.0);
     var first_depth = 100.0;
     var first_demod: u32 = 0u; // 1u = safe to albedo-demodulate in denoiser (diffuse walls/floors), 0u = raw sharp mirror/glass/sky!
+    var touched_water = false; // path interacted with the live water surface on bounce 0/1 this frame
 
     for (var s = 0u; s < spp; s = s + 1u) {
         let cur_idx = prev_n + s;
-        let qmc_aa = sobol_2d(cur_idx, px_h1, px_h2);
+        // Motion frames: progressive index would always be 0 (sampleCount locked to 1), which made every
+        // real-time frame reuse IDENTICAL samples. Use an R2 temporal rotation of the blue-noise QMC instead,
+        // so each frame contributes genuinely new samples to the temporal history.
+        let qmc_idx = select(cur_idx, s, cb_motion);
+        let tf = f32(u.frame_index % 4096u);
+        let qrot = select(vec2<f32>(0.0), fract(vec2<f32>(tf * 0.7548776662, tf * 0.5698402910)), cb_motion);
+        let pxy = gid.xy;
+        let qmc_aa = qmc_bn(qmc_idx, 0x8A3C1E5Bu, 0x1F2D7C49u, pxy, vec2<u32>(0u, 0u), vec2<u32>(37u, 11u), qrot);
         let ndc_x = ((f32(gid.x) + qmc_aa.x) / f32(u.width)) * 2.0 - 1.0;
         let ndc_y = 1.0 - ((f32(gid.y) + qmc_aa.y) / f32(u.height)) * 2.0;
 
@@ -1528,6 +1808,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         var wavelength_locked = false;
         var hero_wl = 0.5;
         var prev_was_specular = true;
+        // Participating water medium state (entered by refracting down through a water surface)
+        var in_water = false;
+        var water_y = 0.0;
+        var water_sigma = vec3<f32>(0.0);
 
         // Zero-division exact exitant radiance recorder for bounce-1 diffuse GI cache deposits
         var cache_recording = false;
@@ -1546,18 +1830,26 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         // Progressive Unbiased Annealing: 100% cache acceleration during motion & early settle,
         // smoothly annealing to 100% pure unbiased multi-bounce path tracing by 64 SPP!
         let p_cache_anneal = clamp(1.0 - f32(cur_idx) / 64.0, 0.0, 1.0);
-        let qmc_vol = sobol_2d(cur_idx, px_h7, px_h8);
+        let qmc_vol = qmc_bn(qmc_idx, 0x5BD1E995u, 0xC2B2AE35u, pxy, vec2<u32>(13u, 52u), vec2<u32>(49u, 27u), qrot);
         var vol_rad = vec3<f32>(0.0);
 
         for (var bounce = 0u; bounce < u.max_bounces; bounce = bounce + 1u) {
             let hit = trace_scene(ro, rd, 1e20);
 
+            // Beer-Lambert absorption for the path segment travelled inside water
+            if (in_water) {
+                let seg_att = exp(-water_sigma * min(hit.t, 60.0));
+                throughput *= seg_att;
+                if (cache_recording) { cache_tp *= seg_att; }
+                if (guide_recording) { guide_tp *= seg_att; }
+            }
+
             // Primary-ray physically-based volumetric single-scattering (Solar God-Rays + Equiangular Fire Halo!)
             if (bounce == 0u && vol_density > 0.0004) {
-                let t_seg = select(min(hit.t, 28.0), 28.0, hit.mat_id == 0xFFFFFFFFu);
+                let t_seg = select(min(hit.t, wu.fog_domain), wu.fog_domain, hit.mat_id == 0xFFFFFFFFu);
                 vol_rad = eval_volumetric_inscatter(ro, rd, t_seg, vol_density, qmc_vol, cb_motion, &seed);
-                // Gentle Beer-Lambert aerial extinction along primary viewing ray
-                throughput *= exp(-vol_density * t_seg * 0.42);
+                // Exact Beer-Lambert extinction along the primary viewing ray (analytic height-fog optical depth)
+                throughput *= exp(-fog_tau(ro, rd, t_seg, vol_density));
             }
 
             if (hit.mat_id == 0xFFFFFFFFu) {
@@ -1575,6 +1867,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
 
             let mat = materials[hit.mat_id];
+            // Only pixels that SEE the water directly (or via a mirror-like chain) are dynamic; walls whose diffuse
+            // bounces merely hit the pool keep full per-pixel convergence (their change is tiny and low-frequency).
+            if (mat.proc_type == 10u && (bounce == 0u || prev_was_specular)) { touched_water = true; }
             var surf = eval_procedural_surface(mat, hit.pos, hit.ns, bounce);
             if (!prev_was_specular && u.filter_glossy > 0.0 && mat.transmission_weight < 0.5) {
                 surf.roughness = max(surf.roughness, u.filter_glossy);
@@ -1641,8 +1936,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
 
             // Owen-Scrambled 2D Sobol QMC for direct sun & BSDF (zero diagonal banding, faster variance drop!)
-            let qmc_sun = sobol_2d(cur_idx, px_h3, px_h4);
-            var direct = sample_direct_lighting_turbo(mat, surf, hit, wo, bounce, qmc_sun, &seed);
+            let qmc_sun = qmc_bn(qmc_idx, 0x27D4EB2Fu, 0x165667B1u, pxy, vec2<u32>(21u, 5u), vec2<u32>(3u, 44u), qrot);
+            var direct = sample_direct_lighting_turbo(mat, surf, hit, wo, bounce, qmc_sun, select(-1.0, water_y - hit.pos.y, in_water), water_sigma, &seed);
             if (bounce == 0u && u.clamp_indirect > 0.0) {
                 let lim0 = u.clamp_indirect * 2.5;
                 let mx = max(direct.x, max(direct.y, direct.z));
@@ -1661,7 +1956,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let coat_w = clamp(mat.coat_weight, 0.0, 1.0);
 
             let rnd_lobe = rand_f32(&seed);
-            let qmc_bsdf = sobol_2d(cur_idx, px_h5, px_h6);
+            let qmc_bsdf = qmc_bn(qmc_idx, 0x94D049BBu, 0xBF58476Du, pxy, vec2<u32>(58u, 33u), vec2<u32>(29u, 61u), qrot);
             let u1 = select(rand_f32(&seed), qmc_bsdf.x, bounce == 0u);
             let u2 = select(rand_f32(&seed), qmc_bsdf.y, bounce == 0u);
 
@@ -1731,7 +2026,20 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                             } else {
                                 rd = normalize(refr);
                                 ro = hit.pos - hit.ng * (EPS * 2.5);
-                                bsdf_w *= sqrt(surf.base_color) * (vec3<f32>(1.0) - F_col) / max(1.0 - p_refl, 1e-5);
+                                if (mat.proc_type == 10u) {
+                                    // Crossing the water surface: absorption is now handled physically by
+                                    // Beer-Lambert along the path inside the medium (no per-interface tint)
+                                    bsdf_w *= (vec3<f32>(1.0) - F_col) / max(1.0 - p_refl, 1e-5);
+                                    if (hit.front_face) {
+                                        in_water = true;
+                                        water_y = hit.pos.y;
+                                        water_sigma = -log(clamp(mat.base_color, vec3<f32>(0.02), vec3<f32>(1.0))) * wu.sigma_scale;
+                                    } else {
+                                        in_water = false;
+                                    }
+                                } else {
+                                    bsdf_w *= sqrt(surf.base_color) * (vec3<f32>(1.0) - F_col) / max(1.0 - p_refl, 1e-5);
+                                }
                             }
                         }
                         prev_was_specular = true;
@@ -1850,21 +2158,25 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     sample_radiance /= f32(spp);
     sample_l2 /= f32(spp);
 
-    if (u.sample_count <= spp || cb_motion || accum_buf[px_idx].a < -0.5) {
+    if (u.sample_count <= spp || cb_motion || accum_buf[px_idx].a < -0.5 || n_acc == 0u) {
         accum_buf[px_idx] = vec4<f32>(sample_radiance, sample_l2);
-        // Pack Albedo (RGBA8) + Normal & Depth (f16x4) + Demodulation Flag (gbuf.w) into 1 single 16-byte write!
+        // Pack Albedo (RGBA8) + Normal & Depth (f16x4) + [demod | live-water | per-pixel N] (gbuf.w) in one 16-byte write!
         gbuf[px_idx] = vec4<u32>(
             pack4x8unorm(vec4<f32>(first_albedo, 1.0)),
             pack2x16float(vec2<f32>(first_normal.x, first_normal.y)),
             pack2x16float(vec2<f32>(first_normal.z, first_depth)),
-            first_demod,
+            first_demod | select(0u, 2u, touched_water) | (spp << 8u),
         );
     } else {
+        // Per-pixel exact 1/N weight; live-water pixels keep a 3-frame rolling window while the water animates
+        var n_new = n_acc + spp;
+        if (water_dyn && touched_water) { n_new = min(n_new, 3u * spp); }
         let prev = accum_buf[px_idx];
-        let w = f32(spp) / f32(u.sample_count);
+        let w = f32(spp) / f32(n_new);
         accum_buf[px_idx] = vec4<f32>(mix(prev.rgb, sample_radiance, w), mix(prev.a, sample_l2, w));
+        let pg = gbuf[px_idx];
+        let new_w = (pg.w & first_demod & 1u) | select(0u, 2u, touched_water) | (min(n_new, 0xFFFFFFu) << 8u);
         if (u.sample_count <= 4u * spp) {
-            let pg = gbuf[px_idx];
             let pa = unpack4x8unorm(pg.x).rgb;
             let pxy = unpack2x16float(pg.y);
             let pzd = unpack2x16float(pg.z);
@@ -1875,8 +2187,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 pack4x8unorm(vec4<f32>(na, 1.0)),
                 pack2x16float(vec2<f32>(nn.x, nn.y)),
                 pack2x16float(vec2<f32>(nn.z, nd)),
-                pg.w & first_demod,
+                new_w,
             );
+        } else {
+            gbuf[px_idx].w = new_w;
         }
     }
 }
