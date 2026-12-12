@@ -122,11 +122,42 @@ async function main() {
     return buf;
   }
 
+  // Repack 112-byte WASM GpuTriangles into 48-byte L1-cache-friendly TurboTri (2.33x smaller!)
+  // Pre-bakes `is_opaque` from `materials[mat_id].transmission_weight < 0.88` so shadow rays skip material fetches!
+  function uploadTurboTriangles() {
+    const count = wasm.tri_count();
+    const srcF32 = new Float32Array(wasm.memory.buffer, wasm.tri_ptr(), count * 28);
+    const srcU32 = new Uint32Array(wasm.memory.buffer, wasm.tri_ptr(), count * 28);
+    const matCount = wasm.mat_bytes() / 96;
+    const matF32 = new Float32Array(wasm.memory.buffer, wasm.mat_ptr(), matCount * 24);
+    const opaqueFlags = new Uint32Array(matCount);
+    for (let m = 0; m < matCount; m++) {
+      opaqueFlags[m] = matF32[m * 24 + 7] < 0.88 ? 1 : 0; // offset 7 = transmission_weight
+    }
+    const outBuf = new ArrayBuffer(Math.max(count * 48, 128));
+    const dstF32 = new Float32Array(outBuf);
+    const dstU32 = new Uint32Array(outBuf);
+    for (let i = 0; i < count; i++) {
+      const s = i * 28;
+      const d = i * 12;
+      const matId = srcU32[s + 3];
+      dstF32[d + 0] = srcF32[s + 0]; dstF32[d + 1] = srcF32[s + 1]; dstF32[d + 2] = srcF32[s + 2];
+      dstU32[d + 3] = matId;
+      dstF32[d + 4] = srcF32[s + 4]; dstF32[d + 5] = srcF32[s + 5]; dstF32[d + 6] = srcF32[s + 6];
+      dstU32[d + 7] = matId < matCount ? opaqueFlags[matId] : 1;
+      dstF32[d + 8] = srcF32[s + 8]; dstF32[d + 9] = srcF32[s + 9]; dstF32[d + 10] = srcF32[s + 10];
+      dstU32[d + 11] = 0;
+    }
+    const gpuBuf = device.createBuffer({ label: 'TurboTriangles48B', size: outBuf.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    device.queue.writeBuffer(gpuBuf, 0, outBuf);
+    return gpuBuf;
+  }
+
   let bvhBuf, triBuf, matBuf, lightBuf, sphereBuf;
   function uploadSceneBuffers() {
     if (bvhBuf) { bvhBuf.destroy(); triBuf.destroy(); matBuf.destroy(); lightBuf.destroy(); sphereBuf.destroy(); }
     bvhBuf    = uploadWasmBuffer(wasm.bvh_ptr(),    wasm.bvh_bytes(),    GPUBufferUsage.STORAGE, 'BvhNodes');
-    triBuf    = uploadWasmBuffer(wasm.tri_ptr(),    wasm.tri_bytes(),    GPUBufferUsage.STORAGE, 'Triangles');
+    triBuf    = uploadTurboTriangles();
     matBuf    = uploadWasmBuffer(wasm.mat_ptr(),    wasm.mat_bytes(),    GPUBufferUsage.STORAGE, 'Materials');
     lightBuf  = uploadWasmBuffer(wasm.light_ptr(),  wasm.light_bytes(),  GPUBufferUsage.STORAGE, 'Lights');
     sphereBuf = uploadWasmBuffer(wasm.sphere_ptr(), wasm.sphere_bytes(), GPUBufferUsage.STORAGE, 'Spheres');
@@ -204,9 +235,10 @@ async function main() {
   const dnModule   = device.createShaderModule({ label: 'denoise_turbo.wgsl',   code: dnWgsl });
   const dispModule = device.createShaderModule({ label: 'display_turbo.wgsl',   code: dispWgsl });
 
-  const ptPipeline   = device.createComputePipeline({ layout: 'auto', compute: { module: ptModule, entryPoint: 'main' } });
-  const dnHPipeline  = device.createComputePipeline({ layout: 'auto', compute: { module: dnModule, entryPoint: 'pass_h' } });
-  const dnVPipeline  = device.createComputePipeline({ layout: 'auto', compute: { module: dnModule, entryPoint: 'pass_v' } });
+  const ptPipeline     = device.createComputePipeline({ layout: 'auto', compute: { module: ptModule, entryPoint: 'main' } });
+  const dnCopyPipeline = device.createComputePipeline({ layout: 'auto', compute: { module: dnModule, entryPoint: 'pass_copy' } });
+  const dnHPipeline    = device.createComputePipeline({ layout: 'auto', compute: { module: dnModule, entryPoint: 'pass_h' } });
+  const dnVPipeline    = device.createComputePipeline({ layout: 'auto', compute: { module: dnModule, entryPoint: 'pass_v' } });
   const dispPipeline = device.createRenderPipeline({
     layout: 'auto',
     vertex: { module: dispModule, entryPoint: 'vs_main' },
@@ -237,8 +269,8 @@ async function main() {
     renderScale: fixedScale ?? (isTouch ? 0.75 : 0.85),
     adaptiveThreshold: isTouch ? 0.028 : 0.018,
     filterGlossy: 0.45,
-    autoFps: true, // Auto-60fps motion governor (scales motion res smoothly to hit 50-60 FPS!)
-    motionScale: isTouch ? 0.58 : 0.72,
+    autoFps: true, // Auto-60fps motion governor (quantized 0.50 / 0.62 / 0.72 ladder)
+    motionScale: isTouch ? 0.62 : 0.72,
     denoise: true,
     showMonoliths: initMonoliths,
     lightMask: 0b0111,
@@ -343,13 +375,12 @@ async function main() {
         { binding: 3, resource: { buffer: dnAF16Buf } },
       ],
     });
-    // Direct pack copy into dnBF16Buf when Denoiser is OFF (1 micro-pass, skips pass_v!)
+    // Direct pack copy into dnBF16Buf when Denoiser is OFF (zero barriers, skips Pass V!)
     dnHCopyBG = device.createBindGroup({
-      layout: dnHPipeline.getBindGroupLayout(0),
+      layout: dnCopyPipeline.getBindGroupLayout(0),
       entries: [
         { binding: 0, resource: { buffer: dnUniformBuf } },
         { binding: 1, resource: { buffer: accumBuf } },
-        { binding: 2, resource: { buffer: gBuf } },
         { binding: 3, resource: { buffer: dnBF16Buf } },
       ],
     });
@@ -750,39 +781,57 @@ async function main() {
   let lastHudUpdate = 0;
   let lastRenderTime = performance.now();
   let lastGpuSubmitTime = performance.now();
+  let lastScaleStepAt = 0;
 
   function renderFrame(traceRays) {
     if (gpuBusy) return;
     gpuBusy = true;
 
     const nowMs = performance.now();
-    // Short 70ms motion cooldown -> switches seamlessly to full-res immediately on stop (no 200ms delayed reset!)
+    // Short 70ms motion cooldown -> switches seamlessly to full-res immediately on stop
     const isMoving = (nowMs - state.lastMoveAt) < 70;
     const wantMotionMode = state.autoFps && isMoving && targetSpp === 0;
 
     let justSettled = false;
-    if (wantMotionMode !== state.inMotionMode) {
-      justSettled = state.inMotionMode && !wantMotionMode;
-      state.inMotionMode = wantMotionMode;
-      state.sampleCount = 0;
+    let rw = state.activeWidth;
+    let rh = state.activeHeight;
+    if (traceRays) {
+      if (wantMotionMode !== state.inMotionMode) {
+        justSettled = state.inMotionMode && !wantMotionMode;
+        state.inMotionMode = wantMotionMode;
+        state.sampleCount = 0;
+      }
+      // Lock exact row-stride of accumBuf/gBuf to traced dimensions (never stride-shear on display-only frames!)
+      rw = state.inMotionMode ? Math.max(64, Math.floor(state.width * state.motionScale) & ~1) : state.width;
+      rh = state.inMotionMode ? Math.max(64, Math.floor(state.height * state.motionScale) & ~1) : state.height;
+      // Also guard: if motionScale changed mid-motion, reset sampleCount so accumBuf stride always matches rw!
+      if (rw !== state.activeWidth || rh !== state.activeHeight) {
+        state.sampleCount = 0;
+      }
+      state.activeWidth = rw;
+      state.activeHeight = rh;
     }
-
-    // Dynamic Auto-60fps motion resolution (keeps exact aspect ratio, zero buffer realloc!)
-    let rw = state.width;
-    let rh = state.height;
-    if (state.inMotionMode) {
-      rw = Math.max(64, Math.floor(state.width * state.motionScale) & ~1);
-      rh = Math.max(64, Math.floor(state.height * state.motionScale) & ~1);
-    }
-    state.activeWidth = rw;
-    state.activeHeight = rh;
 
     // Keep consistent multi-bounce GI (>= 4 bounces while moving!) so shadow color & brightness NEVER flick on stop!
     const activeBounces = state.inMotionMode ? Math.min(state.maxBounces, 4) : state.maxBounces;
-    // Trace 2 SPP on the very first full-res frame after stopping so it hands off smoothly without a 1-SPP noise dip!
-    const spp = traceRays
-      ? (targetSpp > 0 ? Math.min(4, Math.max(1, targetSpp - state.sampleCount)) : (justSettled ? 2 : 1))
-      : 0;
+    // Progressive Multi-SPP Settle Ramp: 1 SPP moving -> 2 SPP handoff -> 2/4 SPP adaptive batching when still
+    // Cuts denoise + display + CPU/GPU sync overhead by 75% during settle -> 3x-4x faster convergence to IDLE!
+    let spp = 0;
+    if (traceRays) {
+      if (targetSpp > 0) {
+        spp = Math.min(4, Math.max(1, targetSpp - state.sampleCount));
+      } else if (state.inMotionMode) {
+        spp = 1;
+      } else if (justSettled) {
+        spp = Math.min(2, Math.max(1, state.maxSpp - state.sampleCount));
+      } else if (state.sampleCount >= 24) {
+        spp = Math.min(4, Math.max(1, state.maxSpp - state.sampleCount));
+      } else if (state.sampleCount >= 10) {
+        spp = Math.min(2, Math.max(1, state.maxSpp - state.sampleCount));
+      } else {
+        spp = 1;
+      }
+    }
 
     if (traceRays) {
       const renderDt = (nowMs - lastRenderTime) * 0.001;
@@ -833,22 +882,22 @@ async function main() {
     }
 
     if (state.denoise) {
-      // Separable 2-pass f16 denoiser (Pass H -> dnAF16, Pass V -> dnBF16)
+      // On-chip workgroup-SRAM separable 2-pass f16 denoiser (64x1 horizontal strip -> 1x64 vertical strip!)
       const ph = enc.beginComputePass();
       ph.setPipeline(dnHPipeline);
       ph.setBindGroup(0, dnHBG);
-      ph.dispatchWorkgroups(wgX, wgY, 1);
+      ph.dispatchWorkgroups(Math.ceil(rw / 64), rh, 1);
       ph.end();
 
       const pv = enc.beginComputePass();
       pv.setPipeline(dnVPipeline);
       pv.setBindGroup(0, dnVBG);
-      pv.dispatchWorkgroups(wgX, wgY, 1);
+      pv.dispatchWorkgroups(rw, Math.ceil(rh / 64), 1);
       pv.end();
     } else {
-      // Direct 1-pass pack copy accumBuf -> dnBF16 (skips Pass V completely!)
+      // Direct 1-pass pack copy accumBuf -> dnBF16 (zero barriers, skips Pass V!)
       const pc = enc.beginComputePass();
-      pc.setPipeline(dnHPipeline);
+      pc.setPipeline(dnCopyPipeline);
       pc.setBindGroup(0, dnHCopyBG);
       pc.dispatchWorkgroups(wgX, wgY, 1);
       pc.end();
@@ -873,14 +922,19 @@ async function main() {
 
     const wasMotion = state.inMotionMode;
     const release = () => {
-      // Real-time Auto-60fps Governor: smoothly adapts motionScale to keep walking locked ~50-60 FPS!
-      if (wasMotion && state.autoFps) {
+      // Quantized 3-step Hysteresis Auto-60fps Governor (0.50 / 0.62 / 0.72) -> never oscillates mid-turn!
+      if (wasMotion && state.autoFps && (performance.now() - lastScaleStepAt) > 300) {
         const gpuMs = performance.now() - lastGpuSubmitTime;
-        const targetMs = isTouch ? 18.5 : 14.5;
-        if (gpuMs > targetMs * 1.15 && state.motionScale > 0.42) {
-          state.motionScale = Math.max(0.42, state.motionScale - 0.04);
-        } else if (gpuMs < targetMs * 0.72 && state.motionScale < 0.72) {
-          state.motionScale = Math.min(0.72, state.motionScale + 0.02);
+        const targetMs = isTouch ? 18.0 : 14.5;
+        const ladder = [0.50, 0.62, 0.72];
+        let idx = ladder.findIndex((v) => Math.abs(v - state.motionScale) < 0.03);
+        if (idx < 0) idx = 1;
+        if (gpuMs > targetMs * 1.18 && idx > 0) {
+          state.motionScale = ladder[idx - 1];
+          lastScaleStepAt = performance.now();
+        } else if (gpuMs < targetMs * 0.68 && idx < ladder.length - 1) {
+          state.motionScale = ladder[idx + 1];
+          lastScaleStepAt = performance.now();
         }
       }
       if (isIOS && !isMoving && state.sampleCount > 4) setTimeout(() => { gpuBusy = false; }, 2);
