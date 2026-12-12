@@ -103,14 +103,13 @@ fn pass_h(@builtin(global_invocation_id) gid: vec3<u32>) {
     let w_i = i32(params.width);
     let cx = i32(gid.x);
     let row_off = gid.y * params.width;
-    let is_motion = params.sample_count <= 2u;
+    let spp_f = max(f32(params.sample_count), 1.0);
+    // Smooth continuous transition from wide motion filter (t=0 at 1 SPP) to crisp settle filter (t=1 at 10+ SPP) — ZERO pop!
+    let t_settle = clamp((spp_f - 1.0) / 9.0, 0.0, 1.0);
 
-    // 7-tap multi-scale kernel during 1-2 SPP motion [-6,-3,-1,0,+1,+3,+6] (kills BOTH 1px stipple & wide GI grain!),
-    // 5-tap crisp kernel during progressive settle [-3,-1,0,+1,+3]!
-    let offs_m = array<i32, 7>(-4, -2, -1, 0, 1, 2, 4);
-    let kw_m = array<f32, 7>(0.09, 0.14, 0.18, 0.18, 0.18, 0.14, 0.09);
-    let offs_s = array<i32, 7>(-3, -2, -1, 0, 1, 2, 3);
-    let kw_s = array<f32, 7>(0.06, 0.14, 0.20, 0.20, 0.20, 0.14, 0.06);
+    let offs = array<i32, 7>(-4, -2, -1, 0, 1, 2, 4);
+    let kw_wide = array<f32, 7>(0.09, 0.14, 0.18, 0.18, 0.18, 0.14, 0.09);
+    let kw_tight = array<f32, 7>(0.03, 0.10, 0.22, 0.30, 0.22, 0.10, 0.03);
 
     var sv: array<vec3<f32>, 7>;
     var sg: array<GSample, 7>;
@@ -124,8 +123,7 @@ fn pass_h(@builtin(global_invocation_id) gid: vec3<u32>) {
             sg[3] = cg;
             continue;
         }
-        let off = select(offs_s[k], offs_m[k], is_motion);
-        let sx = u32(clamp(cx + off, 0, w_i - 1));
+        let sx = u32(clamp(cx + offs[k], 0, w_i - 1));
         let s_idx = row_off + sx;
         let g_val = load_gbuf(s_idx);
         let r_val = accum_src[s_idx].rgb;
@@ -139,27 +137,26 @@ fn pass_h(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    // Tight firefly / dark-speckle suppression right inside the same 7 taps (zero extra reads!)
+    // Smooth firefly / dark-speckle clamp (no discrete jump between motion and settle)
     if (cnt >= 2.0) {
         let mean = m1 / cnt;
-        let k_sig = select(1.70, 1.35, is_motion);
+        let k_sig = mix(1.40, 1.75, t_settle);
         let sigma = sqrt(max(m2 / cnt - mean * mean, vec3<f32>(0.0))) * k_sig + vec3<f32>(0.03);
         center_val = clamp(center_val, max(mean - sigma, vec3<f32>(0.0)), mean + sigma);
         sv[3] = center_val;
     }
 
-    let spp_f = max(f32(params.sample_count), 1.0);
-    let sigma_c = select(1.65 / sqrt(spp_f) + 0.20, select(2.2, 3.6, is_demod), is_motion);
+    let sigma_c = select(2.1 / sqrt(spp_f) + 0.18, 3.2 / pow(spp_f, 0.45) + 0.22, is_demod);
     let sigma_d = max(0.09 * cg.depth, 0.07);
     let center_l = log2(luma(center_val) + 0.05);
 
-    let kw_c = select(kw_s[3], kw_m[3], is_motion);
+    let kw_c = mix(kw_wide[3], kw_tight[3], t_settle);
     var sum_c = center_val * kw_c;
     var sum_w = kw_c;
 
     for (var k = 0; k < 7; k = k + 1) {
         if (k == 3) { continue; }
-        let kw = select(kw_s[k], kw_m[k], is_motion);
+        let kw = mix(kw_wide[k], kw_tight[k], t_settle);
         let w = kw * edge_weight(cg, sg[k], center_l, sv[k], sigma_c, sigma_d);
         sum_c += sv[k] * w;
         sum_w += w;
@@ -184,30 +181,28 @@ fn pass_v(@builtin(global_invocation_id) gid: vec3<u32>) {
     let is_demod = cg.demod != 0u;
     let h_i = i32(params.height);
     let cy = i32(gid.y);
-    let is_motion = params.sample_count <= 2u;
-
-    let offs_m = array<i32, 7>(-4, -2, -1, 0, 1, 2, 4);
-    let kw_m = array<f32, 7>(0.09, 0.14, 0.18, 0.18, 0.18, 0.14, 0.09);
-    let offs_s = array<i32, 7>(-3, -2, -1, 0, 1, 2, 3);
-    let kw_s = array<f32, 7>(0.06, 0.14, 0.20, 0.20, 0.20, 0.14, 0.06);
-
     let spp_f = max(f32(params.sample_count), 1.0);
-    let sigma_c = select(1.65 / sqrt(spp_f) + 0.20, select(2.2, 3.6, is_demod), is_motion);
+    let t_settle = clamp((spp_f - 1.0) / 9.0, 0.0, 1.0);
+
+    let offs = array<i32, 7>(-4, -2, -1, 0, 1, 2, 4);
+    let kw_wide = array<f32, 7>(0.09, 0.14, 0.18, 0.18, 0.18, 0.14, 0.09);
+    let kw_tight = array<f32, 7>(0.03, 0.10, 0.22, 0.30, 0.22, 0.10, 0.03);
+
+    let sigma_c = select(2.1 / sqrt(spp_f) + 0.18, 3.2 / pow(spp_f, 0.45) + 0.22, is_demod);
     let sigma_d = max(0.09 * cg.depth, 0.07);
     let center_l = log2(luma(center_val) + 0.05);
 
-    let kw_c = select(kw_s[3], kw_m[3], is_motion);
+    let kw_c = mix(kw_wide[3], kw_tight[3], t_settle);
     var sum_c = center_val * kw_c;
     var sum_w = kw_c;
 
     for (var k = 0; k < 7; k = k + 1) {
         if (k == 3) { continue; }
-        let off = select(offs_s[k], offs_m[k], is_motion);
-        let sy = u32(clamp(cy + off, 0, h_i - 1));
+        let sy = u32(clamp(cy + offs[k], 0, h_i - 1));
         let s_idx = sy * params.width + gid.x;
         let sv = unpack_hdr(src_f16[s_idx]);
         let sg = load_gbuf(s_idx);
-        let kw = select(kw_s[k], kw_m[k], is_motion);
+        let kw = mix(kw_wide[k], kw_tight[k], t_settle);
         let w = kw * edge_weight(cg, sg, center_l, sv, sigma_c, sigma_d);
         sum_c += sv * w;
         sum_w += w;

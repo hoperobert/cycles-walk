@@ -756,10 +756,13 @@ async function main() {
     gpuBusy = true;
 
     const nowMs = performance.now();
-    const isMoving = (nowMs - state.lastMoveAt) < 200;
+    // Short 70ms motion cooldown -> switches seamlessly to full-res immediately on stop (no 200ms delayed reset!)
+    const isMoving = (nowMs - state.lastMoveAt) < 70;
     const wantMotionMode = state.autoFps && isMoving && targetSpp === 0;
 
+    let justSettled = false;
     if (wantMotionMode !== state.inMotionMode) {
+      justSettled = state.inMotionMode && !wantMotionMode;
       state.inMotionMode = wantMotionMode;
       state.sampleCount = 0;
     }
@@ -774,10 +777,12 @@ async function main() {
     state.activeWidth = rw;
     state.activeHeight = rh;
 
-    // 2-3 bounces during fast motion (3 for Poolrooms/Atrium glass, 2 for opaque Backrooms/Gothic/Palazzo!), full bounces when still
-    const motionBounces = (state.level === 0 || state.level === 2) ? 3 : 2;
-    const activeBounces = state.inMotionMode ? Math.min(state.maxBounces, motionBounces) : state.maxBounces;
-    const spp = traceRays ? (targetSpp > 0 ? Math.min(4, Math.max(1, targetSpp - state.sampleCount)) : 1) : 0;
+    // Keep consistent multi-bounce GI (>= 4 bounces while moving!) so shadow color & brightness NEVER flick on stop!
+    const activeBounces = state.inMotionMode ? Math.min(state.maxBounces, 4) : state.maxBounces;
+    // Trace 2 SPP on the very first full-res frame after stopping so it hands off smoothly without a 1-SPP noise dip!
+    const spp = traceRays
+      ? (targetSpp > 0 ? Math.min(4, Math.max(1, targetSpp - state.sampleCount)) : (justSettled ? 2 : 1))
+      : 0;
 
     if (traceRays) {
       const renderDt = (nowMs - lastRenderTime) * 0.001;
@@ -811,7 +816,7 @@ async function main() {
     dispU32[3] = state.agxLook;
     dispF32[4] = state.exposure;
     dispF32[5] = state.gamma;
-    dispF32[6] = state.inMotionMode ? 0.0 : state.bloom;
+    dispF32[6] = state.bloom; // Keep 4-tap bloom consistent across moving & still (zero highlight pop!)
     dispU32[7] = 0;
     device.queue.writeBuffer(dispUniformBuf, 0, dispScratch);
 
@@ -913,7 +918,7 @@ async function main() {
       applyPendingLevel();
     }
 
-    const needTrace = state.sampleCount < state.maxSpp || (state.inMotionMode && (now - state.lastMoveAt) >= 200);
+    const needTrace = state.sampleCount < state.maxSpp || (state.inMotionMode && (now - state.lastMoveAt) >= 70);
     if (!gpuBusy && (needTrace || state.needsDisplayRefresh)) {
       renderFrame(needTrace);
     }
@@ -925,7 +930,7 @@ async function main() {
     if (now - lastHudUpdate > 180) {
       lastHudUpdate = now;
       const tag = state.sampleCount >= state.maxSpp ? ' (IDLE)' : (state.inMotionMode ? ` (${Math.round(state.motionScale * 100)}%)` : '');
-      const dispBounces = state.inMotionMode ? Math.min(state.maxBounces, (state.level === 0 || state.level === 2) ? 3 : 2) : state.maxBounces;
+      const dispBounces = state.inMotionMode ? Math.min(state.maxBounces, 4) : state.maxBounces;
       $('hud-stats').textContent = `SPP: ${state.sampleCount}/${state.maxSpp}${tag} | FPS: ${Math.round(state.fpsSmooth)} | ${state.activeWidth}x${state.activeHeight} | BOUNCES: ${dispBounces} | 2P-DN: ${state.denoise ? 'ON' : 'OFF'}`;
       const lookStr = state.viewTransform === 0 ? ` — ${LOOK_NAMES[state.agxLook]}` : '';
       $('hud-cm').textContent = `VIEW: ${VIEW_NAMES[state.viewTransform]}${lookStr} | EXP: ${state.exposure >= 0 ? '+' : ''}${state.exposure.toFixed(2)} EV`;
