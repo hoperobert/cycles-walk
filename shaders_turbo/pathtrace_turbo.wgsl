@@ -151,6 +151,12 @@ fn r2_sample(px_shift: vec2<f32>, sample_idx: u32) -> vec2<f32> {
     return fract(px_shift + vec2<f32>(n * 0.7548776662466927, n * 0.5698402909980532));
 }
 
+// Jimenez Interleaved Gradient Noise (Blue-Noise-like spatial dithering -> eliminates clumpy 1-SPP motion blotches!)
+fn ign_noise(px: vec2<f32>, frame: u32) -> f32 {
+    let p = px + vec2<f32>(f32(frame & 63u) * 5.588238);
+    return fract(52.9829189 * fract(0.06711056 * p.x + 0.00583715 * p.y));
+}
+
 // ============================================================================
 // 3x Faster Branchless 3D Value Noise (8 integer mixes vs 24 PCG calls!)
 // ============================================================================
@@ -883,6 +889,7 @@ fn sample_direct_lighting_turbo(
     wo: vec3<f32>,
     bounce: u32,
     qmc_sun: vec2<f32>,
+    ign_u: f32,
     seed: ptr<function, u32>,
 ) -> vec3<f32> {
     if (mat.transmission_weight >= 0.88 && surf.roughness < 0.05) { return vec3<f32>(0.0); }
@@ -909,18 +916,58 @@ fn sample_direct_lighting_turbo(
 
     if (u.num_lights == 0u) { return Lo; }
 
-    // Full-Bounce Weighted Reservoir Importance Sampling (RIS):
-    // Evaluates ALL active lights' exact unoccluded irradiance cheaply in registers, then fires ONLY 1 shadow ray!
-    // Cuts total shadow rays by ~75% across all 5 worlds with zero black-pixel lottery!
+    if (bounce == 0u) {
+        // Bounce 0: Deterministic Dominant Light (ZERO flicker while walking/turning!) + Unbiased RIS over remaining lights!
+        var best_i = 0xFFFFFFFFu;
+        var best_w = 0.0;
+        for (var i = 0u; i < u.num_lights; i = i + 1u) {
+            let L = lights[i];
+            if ((L.group_mask & u.light_mask) == 0u) { continue; }
+            let w_i = estimate_light_weight(L, surf.normal, hit.ng, ro);
+            if (w_i > best_w) {
+                best_w = w_i;
+                best_i = i;
+            }
+        }
+        if (best_i != 0xFFFFFFFFu && best_w > 0.008) {
+            Lo += eval_single_light(lights[best_i], mat, surf, hit, wo, ro, seed);
+        }
+
+        // Unbiased Secondary RIS over all OTHER lights (spatially blue-noise stratified via ign_u!)
+        var sum_w = 0.0;
+        var chosen_w = 0.0;
+        var chosen_i = 0xFFFFFFFFu;
+        var r_step = ign_u;
+        for (var i = 0u; i < u.num_lights; i = i + 1u) {
+            if (i == best_i) { continue; }
+            let L = lights[i];
+            if ((L.group_mask & u.light_mask) == 0u) { continue; }
+            let w_i = estimate_light_weight(L, surf.normal, hit.ng, ro);
+            if (w_i > 0.010) {
+                sum_w += w_i;
+                r_step = fract(r_step + 0.61803398875);
+                if (r_step * sum_w < w_i) {
+                    chosen_i = i;
+                    chosen_w = w_i;
+                }
+            }
+        }
+        if (chosen_i != 0xFFFFFFFFu && chosen_w > 1e-6) {
+            let ris_weight = min(sum_w / chosen_w, 5.0);
+            Lo += eval_single_light(lights[chosen_i], mat, surf, hit, wo, ro, seed) * ris_weight;
+        }
+        return Lo;
+    }
+
+    // Bounce >= 1: Single-shadow-ray Weighted Reservoir Importance Sampling (RIS)
     var sum_w = 0.0;
     var chosen_w = 0.0;
     var chosen_i = 0xFFFFFFFFu;
-    let min_w = select(0.005, 0.008, bounce == 0u);
     for (var i = 0u; i < u.num_lights; i = i + 1u) {
         let L = lights[i];
         if ((L.group_mask & u.light_mask) == 0u) { continue; }
         let w_i = estimate_light_weight(L, surf.normal, hit.ng, ro);
-        if (w_i > min_w) {
+        if (w_i > 0.005) {
             sum_w += w_i;
             if (rand_f32(seed) * sum_w < w_i) {
                 chosen_i = i;
@@ -929,7 +976,7 @@ fn sample_direct_lighting_turbo(
         }
     }
     if (chosen_i != 0xFFFFFFFFu && chosen_w > 1e-6) {
-        let ris_weight = min(sum_w / chosen_w, select(4.0, 6.0, bounce == 0u));
+        let ris_weight = min(sum_w / chosen_w, 4.0);
         Lo += eval_single_light(lights[chosen_i], mat, surf, hit, wo, ro, seed) * ris_weight;
     }
     return Lo;
@@ -964,12 +1011,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let px_shift_aa = vec2<f32>(f32(px_h1 & 0xFFFFu), f32(px_h1 >> 16u)) * (1.0 / 65536.0);
     let px_shift_sun = vec2<f32>(f32(px_h2 & 0xFFFFu), f32(px_h2 >> 16u)) * (1.0 / 65536.0);
     let px_shift_bsdf = vec2<f32>(f32(px_h3 & 0xFFFFu), f32(px_h3 >> 16u)) * (1.0 / 65536.0);
+    // Blue-noise-like Interleaved Gradient Noise for crisp 1-SPP moving frames!
+    let ign_u = ign_noise(vec2<f32>(f32(gid.x), f32(gid.y)), u.frame_index);
+    let ign_v = ign_noise(vec2<f32>(f32(gid.x) + 17.0, f32(gid.y) + 31.0), u.frame_index + 1u);
 
     var sample_radiance = vec3<f32>(0.0);
     var sample_l2 = 0.0;
     var first_albedo = vec3<f32>(0.0);
     var first_normal = vec3<f32>(0.0, 1.0, 0.0);
     var first_depth = 100.0;
+    var first_demod: u32 = 0u; // 1u = safe to albedo-demodulate in denoiser (diffuse walls/floors), 0u = raw sharp mirror/glass/sky!
 
     for (var s = 0u; s < spp; s = s + 1u) {
         let cur_idx = prev_n + s;
@@ -1024,6 +1075,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 first_albedo = clamp(select(surf.base_color, mat.emission_color, mat.emission_strength > 0.0), vec3<f32>(0.0), vec3<f32>(1.0));
                 first_normal = surf.normal;
                 first_depth = min(hit.t, 100.0);
+                // Safe to albedo-demodulate ONLY on diffuse architectural surfaces (NEVER chrome, glass, water, emissives, or mirrors!)
+                let is_diff = mat.metallic < 0.4 && mat.transmission_weight < 0.4 && mat.emission_strength <= 0.0 && surf.roughness > 0.16;
+                first_demod = select(0u, 1u, is_diff);
             }
 
             if (mat.emission_strength > 0.0) {
@@ -1036,8 +1090,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 break;
             }
 
-            let qmc_sun = r2_sample(px_shift_sun, cur_idx);
-            var direct = sample_direct_lighting_turbo(mat, surf, hit, wo, bounce, qmc_sun, &seed);
+            let qmc_sun = select(r2_sample(px_shift_sun, cur_idx), vec2<f32>(ign_u, ign_v), u.sample_count <= 2u);
+            var direct = sample_direct_lighting_turbo(mat, surf, hit, wo, bounce, qmc_sun, ign_u, &seed);
             let clamp_lim = select(u.clamp_indirect, u.clamp_indirect * 2.5, bounce == 0u);
             if (clamp_lim > 0.0) {
                 let mx = max(direct.x, max(direct.y, direct.z));
@@ -1054,7 +1108,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let coat_w = clamp(mat.coat_weight, 0.0, 1.0);
 
             let rnd_lobe = rand_f32(&seed);
-            let qmc_bsdf = r2_sample(px_shift_bsdf, cur_idx);
+            // Blue-noise IGN for 1-SPP motion frames -> uniform high-frequency noise that denoiser erases cleanly!
+            let qmc_bsdf = select(r2_sample(px_shift_bsdf, cur_idx), vec2<f32>(ign_v, fract(ign_u + 0.381966)), u.sample_count <= 2u);
             let u1 = select(rand_f32(&seed), qmc_bsdf.x, bounce == 0u);
             let u2 = select(rand_f32(&seed), qmc_bsdf.y, bounce == 0u);
 
@@ -1181,12 +1236,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     if (u.sample_count <= spp) {
         accum_buf[px_idx] = vec4<f32>(sample_radiance, sample_l2);
-        // Pack Albedo (RGBA8) + Normal & Depth (f16x4) into 1 single 16-byte G-Buffer write!
+        // Pack Albedo (RGBA8) + Normal & Depth (f16x4) + Demodulation Flag (gbuf.w) into 1 single 16-byte write!
         gbuf[px_idx] = vec4<u32>(
             pack4x8unorm(vec4<f32>(first_albedo, 1.0)),
             pack2x16float(vec2<f32>(first_normal.x, first_normal.y)),
             pack2x16float(vec2<f32>(first_normal.z, first_depth)),
-            0u,
+            first_demod,
         );
     } else {
         let prev = accum_buf[px_idx];
@@ -1204,7 +1259,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 pack4x8unorm(vec4<f32>(na, 1.0)),
                 pack2x16float(vec2<f32>(nn.x, nn.y)),
                 pack2x16float(vec2<f32>(nn.z, nd)),
-                0u,
+                pg.w & first_demod,
             );
         }
     }

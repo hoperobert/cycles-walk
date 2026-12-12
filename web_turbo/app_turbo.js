@@ -238,7 +238,7 @@ async function main() {
     adaptiveThreshold: isTouch ? 0.028 : 0.018,
     filterGlossy: 0.45,
     autoFps: true, // Auto-60fps motion governor (scales motion res smoothly to hit 50-60 FPS!)
-    motionScale: isTouch ? 0.50 : 0.65,
+    motionScale: isTouch ? 0.58 : 0.72,
     denoise: true,
     showMonoliths: initMonoliths,
     lightMask: 0b0111,
