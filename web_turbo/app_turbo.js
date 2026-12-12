@@ -1,7 +1,10 @@
 // CYCLES WALK TURBO — Extreme-Optimized WebGPU Host
 // Uses the untouched compiled Rust WASM core (../web/cycles_walk_core.wasm) & Blender 5.3.1 OCIO LUTs,
-// paired with RIS indirect sampling, packed f16/u8 G-Buffer & HDR buffers, 2-pass separable denoiser,
-// 4-tap Fog Glow bloom, and an Auto-60fps interactive frame-time governor!
+// plus separate Turbo complex architectural showcase worlds (scenes_turbo.js),
+// paired with Online GPU vMF Path Guiding, World-Space GI Cache, Sobol-Burley QMC,
+// Multiscatter GGX, packed f16/u8 G-Buffer & HDR buffers, 2-pass separable denoiser, & FidelityFX CAS!
+
+import { TURBO_EXTRA_LEVELS, TurboExtraWorldController } from './scenes_turbo.js';
 
 const VIEW_NAMES = [
   'AgX (Blender 5.3)',
@@ -54,6 +57,7 @@ const LEVEL_META = [
     focals: [22, 22, 22, 24],
     sunEl: 11, sunAz: 210, sunStrength: 0.45, skyStrength: 0.22,
   },
+  ...TURBO_EXTRA_LEVELS,
 ];
 
 const $ = (id) => document.getElementById(id);
@@ -77,7 +81,7 @@ async function loadText(url) {
 
 async function main() {
   const params = new URLSearchParams(window.location.search);
-  const initLevel = params.has('level') ? Math.max(0, Math.min(4, parseInt(params.get('level'), 10) || 0)) : 0;
+  const initLevel = params.has('level') ? Math.max(0, Math.min(LEVEL_META.length - 1, parseInt(params.get('level'), 10) || 0)) : 0;
   const initView = params.has('view') ? parseInt(params.get('view'), 10) : 0;
   const initMonoliths = params.get('monoliths') === '1';
   const hideHud = params.get('hud') === '0';
@@ -107,18 +111,36 @@ async function main() {
   const wasm = instance.exports;
   const mem = () => new Uint8Array(wasm.memory.buffer);
 
+  const extraWorld = new TurboExtraWorldController();
   const t0 = performance.now();
   wasm.engine_init();
-  if (initLevel !== 0) wasm.load_level(initLevel);
-  wasm.apply_bookmark(initView);
-  let triCount = wasm.tri_count();
-  let bvhCount = wasm.bvh_count();
-  console.log(`[TURBO] Rust WASM SAH BVH (L${initLevel}): ${triCount} tris -> ${bvhCount} nodes in ${(performance.now() - t0).toFixed(1)}ms`);
+  let triCount = 0;
+  let bvhCount = 0;
+  if (initLevel >= 5) {
+    const gd = extraWorld.loadLevel(initLevel);
+    extraWorld.applyBookmark(initView);
+    triCount = gd.triCount;
+    bvhCount = gd.bvhCount;
+    console.log(`[TURBO] Showcase SAH BVH (L${initLevel}): ${triCount} tris -> ${bvhCount} nodes in ${(performance.now() - t0).toFixed(1)}ms`);
+  } else {
+    if (initLevel !== 0) wasm.load_level(initLevel);
+    wasm.apply_bookmark(initView);
+    triCount = wasm.tri_count();
+    bvhCount = wasm.bvh_count();
+    console.log(`[TURBO] Rust WASM SAH BVH (L${initLevel}): ${triCount} tris -> ${bvhCount} nodes in ${(performance.now() - t0).toFixed(1)}ms`);
+  }
 
   function uploadWasmBuffer(ptr, byteLen, usage, label) {
     const aligned = (byteLen + 3) & ~3;
     const buf = device.createBuffer({ label, size: Math.max(aligned, 128), usage: usage | GPUBufferUsage.COPY_DST });
     if (byteLen > 0) device.queue.writeBuffer(buf, 0, mem(), ptr, byteLen);
+    return buf;
+  }
+
+  function uploadArrayBuffer(arrBuf, usage, label) {
+    const aligned = (arrBuf.byteLength + 3) & ~3;
+    const buf = device.createBuffer({ label, size: Math.max(aligned, 128), usage: usage | GPUBufferUsage.COPY_DST });
+    if (arrBuf.byteLength > 0) device.queue.writeBuffer(buf, 0, arrBuf);
     return buf;
   }
 
@@ -156,11 +178,20 @@ async function main() {
   let bvhBuf, triBuf, matBuf, lightBuf, sphereBuf;
   function uploadSceneBuffers() {
     if (bvhBuf) { bvhBuf.destroy(); triBuf.destroy(); matBuf.destroy(); lightBuf.destroy(); sphereBuf.destroy(); }
-    bvhBuf    = uploadWasmBuffer(wasm.bvh_ptr(),    wasm.bvh_bytes(),    GPUBufferUsage.STORAGE, 'BvhNodes');
-    triBuf    = uploadTurboTriangles();
-    matBuf    = uploadWasmBuffer(wasm.mat_ptr(),    wasm.mat_bytes(),    GPUBufferUsage.STORAGE, 'Materials');
-    lightBuf  = uploadWasmBuffer(wasm.light_ptr(),  wasm.light_bytes(),  GPUBufferUsage.STORAGE, 'Lights');
-    sphereBuf = uploadWasmBuffer(wasm.sphere_ptr(), wasm.sphere_bytes(), GPUBufferUsage.STORAGE, 'Spheres');
+    if (extraWorld.active && extraWorld.gpuData) {
+      const gd = extraWorld.gpuData;
+      bvhBuf    = uploadArrayBuffer(gd.bvhBytes,    GPUBufferUsage.STORAGE, 'BvhNodesExtra');
+      triBuf    = uploadArrayBuffer(gd.triBytes,    GPUBufferUsage.STORAGE, 'TurboTriangles48BExtra');
+      matBuf    = uploadArrayBuffer(gd.matBytes,    GPUBufferUsage.STORAGE, 'MaterialsExtra');
+      lightBuf  = uploadArrayBuffer(gd.lightBytes,  GPUBufferUsage.STORAGE, 'LightsExtra');
+      sphereBuf = uploadArrayBuffer(gd.sphereBytes, GPUBufferUsage.STORAGE, 'SpheresExtra');
+    } else {
+      bvhBuf    = uploadWasmBuffer(wasm.bvh_ptr(),    wasm.bvh_bytes(),    GPUBufferUsage.STORAGE, 'BvhNodes');
+      triBuf    = uploadTurboTriangles();
+      matBuf    = uploadWasmBuffer(wasm.mat_ptr(),    wasm.mat_bytes(),    GPUBufferUsage.STORAGE, 'Materials');
+      lightBuf  = uploadWasmBuffer(wasm.light_ptr(),  wasm.light_bytes(),  GPUBufferUsage.STORAGE, 'Lights');
+      sphereBuf = uploadWasmBuffer(wasm.sphere_ptr(), wasm.sphere_bytes(), GPUBufferUsage.STORAGE, 'Spheres');
+    }
   }
   uploadSceneBuffers();
 
@@ -415,6 +446,10 @@ async function main() {
     wasm.set_player_modes(state.flyMode ? 1 : 0, state.crouch ? 1 : 0);
     wasm.set_sun(state.sunEl, state.sunAz, state.sunAngle, state.sunStrength, state.skyStrength);
     wasm.set_cycles_sampling(state.adaptiveThreshold, state.filterGlossy);
+    extraWorld.setCameraLens(state.focalMm, state.fstop, state.focusDist);
+    extraWorld.setPlayerModes(state.flyMode ? 1 : 0, state.crouch ? 1 : 0);
+    extraWorld.setSun(state.sunEl, state.sunAz, state.sunAngle, state.sunStrength, state.skyStrength);
+    extraWorld.setCyclesSampling(state.adaptiveThreshold, state.filterGlossy);
   }
   syncWasmParams();
 
@@ -517,9 +552,16 @@ async function main() {
     const lvl = state.pendingLevel;
     state.pendingLevel = null;
     const tStart = performance.now();
-    wasm.load_level(lvl);
-    triCount = wasm.tri_count();
-    bvhCount = wasm.bvh_count();
+    if (lvl >= 5) {
+      const gd = extraWorld.loadLevel(lvl);
+      triCount = gd.triCount;
+      bvhCount = gd.bvhCount;
+    } else {
+      extraWorld.active = false;
+      wasm.load_level(lvl);
+      triCount = wasm.tri_count();
+      bvhCount = wasm.bvh_count();
+    }
     uploadSceneBuffers();
     rebuildPtBG();
     state.level = lvl;
@@ -547,6 +589,10 @@ async function main() {
     btn.addEventListener('click', () => requestLevelSwitch(parseInt(btn.dataset.lvl, 10)));
   });
 
+  if ($('m-btn-world')) {
+    $('m-btn-world').addEventListener('click', () => requestLevelSwitch(state.level + 1));
+  }
+
   $('m-btn-view').addEventListener('click', () => {
     const nextIdx = (state.viewIdx + 1) % 4;
     const btn = $(`bm-${nextIdx}`);
@@ -557,7 +603,8 @@ async function main() {
     btn.addEventListener('click', () => {
       const idx = parseInt(btn.dataset.bm, 10);
       state.viewIdx = idx;
-      wasm.apply_bookmark(idx);
+      if (extraWorld.active) extraWorld.applyBookmark(idx);
+      else wasm.apply_bookmark(idx);
       const meta = LEVEL_META[state.level];
       state.focalMm = meta.focals[idx] ?? 24;
       $('rng-focal').value = String(state.focalMm);
@@ -680,7 +727,8 @@ async function main() {
   });
   document.addEventListener('mousemove', (e) => {
     if (document.pointerLockElement === canvas) {
-      wasm.rotate_camera(e.movementX * 0.0022, e.movementY * 0.0022);
+      if (extraWorld.active) extraWorld.rotateCamera(e.movementX * 0.0022, e.movementY * 0.0022);
+      else wasm.rotate_camera(e.movementX * 0.0022, e.movementY * 0.0022);
       markCameraMotion();
     }
   });
@@ -736,7 +784,8 @@ async function main() {
         const dx = t.clientX - touchState.lookLastX;
         const dy = t.clientY - touchState.lookLastY;
         touchState.lookLastX = t.clientX; touchState.lookLastY = t.clientY;
-        wasm.rotate_camera(dx * 0.0048, dy * 0.0048);
+        if (extraWorld.active) extraWorld.rotateCamera(dx * 0.0048, dy * 0.0048);
+        else wasm.rotate_camera(dx * 0.0048, dy * 0.0048);
         markCameraMotion();
         break;
       }
@@ -859,11 +908,19 @@ async function main() {
       state.frameIndex = (state.frameIndex + 1) >>> 0;
       state.sampleCount += spp;
 
-      const uPtr = wasm.prepare_uniforms(
-        rw, rh, state.frameIndex, state.sampleCount,
-        activeBounces, spp, state.lightMask, state.showMonoliths ? 1 : 0,
-      );
-      device.queue.writeBuffer(ptUniformBuf, 0, mem(), uPtr, wasm.uniforms_bytes());
+      if (extraWorld.active) {
+        const uBuf = extraWorld.prepareUniforms(
+          rw, rh, state.frameIndex, state.sampleCount,
+          activeBounces, spp, state.lightMask, state.showMonoliths ? 1 : 0,
+        );
+        device.queue.writeBuffer(ptUniformBuf, 0, uBuf);
+      } else {
+        const uPtr = wasm.prepare_uniforms(
+          rw, rh, state.frameIndex, state.sampleCount,
+          activeBounces, spp, state.lightMask, state.showMonoliths ? 1 : 0,
+        );
+        device.queue.writeBuffer(ptUniformBuf, 0, mem(), uPtr, wasm.uniforms_bytes());
+      }
       // Patch pad_u0 (byte offset 152) to toggle World-Space vMF Guiding + Radiance Cache without modifying WASM!
       giFlagF32[0] = state.giCache ? 0.0 : 1.0;
       device.queue.writeBuffer(ptUniformBuf, 152, giFlagF32);
@@ -983,7 +1040,9 @@ async function main() {
     const sprint = (keys.has('ShiftLeft') || keys.has('ShiftRight') || joyMag > 0.92) ? 1 : 0;
     const jump = keys.has('Space') ? 1 : 0;
 
-    const moveRes = wasm.step_player(dt, fwd, right, up, sprint, jump);
+    const moveRes = extraWorld.active
+      ? extraWorld.stepPlayer(dt, fwd, right, up, sprint, jump)
+      : wasm.step_player(dt, fwd, right, up, sprint, jump);
     if (moveRes === 2) {
       resetAccum();
       showToast('NON-EUCLIDEAN THRESHOLD');

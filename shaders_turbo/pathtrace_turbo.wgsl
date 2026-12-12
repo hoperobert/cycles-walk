@@ -639,6 +639,74 @@ fn eval_procedural_surface(mat: Material, pos: vec3<f32>, ng: vec3<f32>, bounce:
         return out;
     }
 
+    if (pt == 15u) {
+        // Honed Roman Travertine / Stratified Warm Limestone Blocks
+        let bw = 1.20;
+        let bh = 0.60;
+        let row = floor(uv.y / bh);
+        let shift = select(0.0, 0.5, (i32(row) & 1) != 0);
+        let bx = uv.x / bw + shift;
+        let col = floor(bx);
+        let lx = fract(bx) * bw;
+        let ly = fract(uv.y / bh) * bh;
+        let h = fract(sin(dot(vec2<f32>(col, row), vec2<f32>(127.1, 311.7))) * 43758.5453);
+        let seam = smoothstep(0.004, 0.011, min(lx, bw - lx)) * smoothstep(0.004, 0.011, min(ly, bh - ly));
+        let strata = fast_fbm2(vec3<f32>(pos.x * 0.85, pos.y * 5.2, pos.z * 0.85) + vec3<f32>(h * 2.4));
+        let pore = smoothstep(0.70, 0.86, fast_noise3(vec3<f32>(pos.x * 7.0, pos.y * 22.0, pos.z * 7.0)));
+        let tone = mix(0.92, 1.08, h) * mix(0.84, 1.12, strata) * mix(1.0, 0.68, pore * 0.55) * mix(0.52, 1.0, seam);
+        out.base_color = mat.base_color * tone;
+        out.roughness = clamp(mat.roughness + (1.0 - strata) * 0.14 + pore * 0.25 + (1.0 - seam) * 0.30, 0.12, 0.92);
+        return out;
+    }
+
+    if (pt == 16u) {
+        // Dark Volcanic Basalt & Wet Bathhouse Slate (waterline moisture sheen below y=0.85)
+        let bw = 0.95;
+        let bh = 0.42;
+        let row = floor(uv.y / bh);
+        let shift = select(0.0, 0.4, (i32(row) & 1) != 0);
+        let bx = uv.x / bw + shift;
+        let col = floor(bx);
+        let lx = fract(bx) * bw;
+        let ly = fract(uv.y / bh) * bh;
+        let h = fract(sin(dot(vec2<f32>(col, row), vec2<f32>(91.7, 269.5))) * 43758.5453);
+        let dx = min(lx, bw - lx);
+        let dy = min(ly, bh - ly);
+        let joint = smoothstep(0.005, 0.014, dx) * smoothstep(0.005, 0.014, dy);
+        let grain = fast_fbm2(pos * 1.45 + vec3<f32>(h * 3.5));
+        let wet = 1.0 - smoothstep(0.15, 0.95, pos.y);
+        let puddle = smoothstep(0.52, 0.68, fast_fbm2(pos * 0.55 + vec3<f32>(4.2, 0.0, 1.9))) * select(0.0, 1.0, abs(ng.y) > 0.7);
+        let wetness = clamp(max(wet * 0.75, puddle), 0.0, 1.0);
+        var col_s = mat.base_color * mix(0.80, 1.20, h) * mix(0.82, 1.14, grain) * mix(0.38, 1.0, joint);
+        col_s *= mix(1.0, 0.66, wetness);
+        var bump = vec2<f32>(0.0, 0.0);
+        if (dx < 0.020) { bump.x = select(1.0, -1.0, lx < bw * 0.5) * (1.0 - smoothstep(0.005, 0.020, dx)) * 0.18; }
+        if (dy < 0.020) { bump.y = select(1.0, -1.0, ly < bh * 0.5) * (1.0 - smoothstep(0.005, 0.020, dy)) * 0.18; }
+        out.base_color = col_s;
+        out.roughness = mix(clamp(mat.roughness + (grain - 0.5) * 0.18 + (1.0 - joint) * 0.28, 0.18, 0.92), 0.055, wetness * joint);
+        out.normal = normalize(ng + tangent * bump.x + bitangent * bump.y);
+        return out;
+    }
+
+    if (pt == 17u) {
+        // Architectural Honed Terrazzo (Museum Stone Floor w/ Aggregate Chips & Brass Divider Strips)
+        let tile = 2.00;
+        let local = fract(uv / tile) * tile;
+        let dx = min(local.x, tile - local.x);
+        let dy = min(local.y, tile - local.y);
+        let brass_strip = 1.0 - smoothstep(0.003, 0.006, min(dx, dy));
+        let chip_n = fast_noise3(pos * 28.0);
+        let chip_n2 = fast_noise3(pos * 13.0 + vec3<f32>(7.1, 2.3, 4.9));
+        let macro_n = fast_fbm2(pos * 0.50);
+        var base = mat.base_color * mix(0.92, 1.07, macro_n);
+        if (chip_n > 0.78) { base *= 0.62; }
+        else if (chip_n < 0.16) { base = mix(base, vec3<f32>(0.92, 0.89, 0.84), 0.55); }
+        if (chip_n2 > 0.82) { base = mix(base, vec3<f32>(0.55, 0.48, 0.40), 0.40); }
+        out.base_color = mix(base, vec3<f32>(0.78, 0.64, 0.34), brass_strip);
+        out.roughness = mix(clamp(mat.roughness + (macro_n - 0.5) * 0.08, 0.09, 0.35), 0.24, brass_strip);
+        return out;
+    }
+
     return out;
 }
 
