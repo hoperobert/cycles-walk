@@ -1,0 +1,18 @@
+[package]
+name = "cycles_walk"
+version = "0.1.0"
+edition = "2021"
+description = "Real-time Rust + wgpu GPU Path Tracer recreating Blender 5.3.1 Cycles 1:1 in a walkable minimalist brutalist concrete world"
+
+[dependencies]
+wgpu = "24"
+winit = "0.30"
+pollster = "0.4"
+bytemuck = { version = "1.21", features = ["derive"] }
+glam = "0.29"
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

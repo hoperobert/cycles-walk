@@ -1,0 +1,16 @@
+# Rust build artifacts (keep compiled web/cycles_walk_core.wasm committed for instant browser play!)
+/target/
+/wasm_core/target/
+*.rs.bk
+*.pdb
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Local captures / temp screenshots
+*.png
+*.mp4
+!docs/*.png
