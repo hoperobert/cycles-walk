@@ -217,32 +217,33 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (hist_valid && stat_cnt >= 2.0) {
         let mean = m1 / stat_cnt;
         let sigma = sqrt(max(m2 / stat_cnt - mean * mean, vec3<f32>(0.0)));
-        let k_clamp = select(1.45, 2.25, cg.demod != 0u);
+        let k_clamp = select(1.50, 2.65, cg.demod != 0u);
         let lo = max(mean - sigma * k_clamp - vec3<f32>(0.02), vec3<f32>(0.0));
         let hi = mean + sigma * k_clamp + vec3<f32>(0.04);
         hist_val = clamp(hist_val, lo, hi);
     }
 
-    // 4. Temporal Blending (Motion Checkerboard vs Smooth Settle Handoff)
+    // 4. Temporal Blending (Crimson Desert / BlackSpace Motion + Smooth Settle Handoff)
     var out_sp = cur_val;
     var out_len = 1.0;
 
     if (tu.mode == 1u) {
-        // Real-Time Motion Mode: accumulate up to 14 effective SPP on diffuse (6 on glossy/water)!
-        let max_hist = select(6.0, 14.0, cg.demod != 0u);
+        // Real-Time Motion Mode: accumulate up to 24 effective SPP on diffuse GI (8 on glossy/water)!
+        let max_hist = select(8.0, 24.0, cg.demod != 0u);
         if (hist_valid) {
             if (is_inactive_cb) {
-                // Reprojected inactive pixel keeps its clean history with subtle 15% fresh neighbor anchor!
+                // Reprojected inactive pixel keeps its clean history with subtle 10% fresh neighbor anchor!
                 out_len = clamp(prev_len, 1.0, max_hist);
-                out_sp = mix(hist_val, cur_val, 0.15);
+                out_sp = mix(hist_val, cur_val, 0.10);
             } else {
                 out_len = min(prev_len + 1.0, max_hist);
-                let alpha = max(1.0 / out_len, select(0.18, 0.085, cg.demod != 0u));
+                let alpha = max(1.0 / out_len, select(0.15, 0.055, cg.demod != 0u));
                 out_sp = mix(hist_val, cur_val, alpha);
             }
         } else {
+            // Spatial-first disocclusion fill: newly revealed screen edges immediately get 3x3 bilateral GI!
             out_len = 1.0;
-            out_sp = cur_val;
+            out_sp = select(cur_val, mix(cur_val, sp_sum / max(sp_w, 1e-5), 0.72), sp_w > 1e-4 && cg.demod != 0u);
         }
     } else {
         // Mode 2: Seamless Settle Handoff (frames 1..7 after stopping -> decays moving history to 0% smoothly!)

@@ -136,20 +136,31 @@ struct Uniforms {
 // (65536 slots x 10 u32 = 2.62 MB; 8th storage buffer = exact WebGPU baseline limit!)
 @group(0) @binding(8) var<storage, read_write> cache_buf: array<atomic<u32>>;
 
-// Real-time GPU water solver output (h, h_prev, dh/dx, dh/dz) — sampled textures don't count toward the 8 storage-buffer limit!
+// Real-time GPU water solver + Blender Principled Volume fog + Physical Weather & Clouds (128B aligned)
 struct WaterUniforms {
-    rect: vec4<f32>,    // (x_min, z_min, x_max, z_max) of the simulated water surface
+    rect: vec4<f32>,         // (x_min, z_min, x_max, z_max) of the simulated water surface
     surf_y: f32,
     enabled: f32,
     res: f32,
-    sigma_scale: f32,   // Beer-Lambert absorption scale (per metre)
+    sigma_scale: f32,        // Beer-Lambert absorption scale (per metre)
     // Blender Principled Volume world fog
-    fog_color: vec3<f32>,  // scattering albedo colour (sigma_s = density * color, sigma_t = density)
-    fog_g: f32,            // Henyey-Greenstein anisotropy
-    fog_falloff: f32,      // exponential height falloff (per metre) -> ground mist; 0 = homogeneous
-    fog_base_y: f32,       // height below which density is constant
-    fog_domain: f32,       // volume domain size (metres) -> bounds optical depth like a Blender fog cube
-    fog_pad: f32,
+    fog_color: vec3<f32>,    // scattering albedo colour (sigma_s = density * color, sigma_t = density)
+    fog_g: f32,              // Henyey-Greenstein anisotropy
+    fog_falloff: f32,        // exponential height falloff (per metre) -> ground mist; 0 = homogeneous
+    fog_base_y: f32,         // height below which density is constant
+    fog_domain: f32,         // volume domain size (metres) -> bounds optical depth like a Blender fog cube
+    // Blender Physical Weather & Volumetric Clouds
+    cloud_coverage: f32,     // 0.0 (clear) .. 1.0 (heavy overcast/storm)
+    cloud_density: f32,      // optical thickness multiplier (0.0 .. 2.0)
+    cloud_time: f32,         // wind-driven cloud & rain animation clock (seconds)
+    rain_intensity: f32,     // 0.0 .. 1.0 (visible 3D rain streaks + puddle ripples)
+    wetness: f32,            // 0.0 .. 1.0 (dynamic outdoor porous darkening + mirror puddles)
+    lightning_flash: f32,    // 0.0 .. 1.0 (storm cloud sheet-lightning illumination)
+    wind_x: f32,             // wind X (m/s)
+    wind_z: f32,             // wind Z (m/s)
+    cloud_darkness: f32,     // 0.0 (bright cumulus) .. 1.0 (dark slate storm clouds)
+    pad_w0: vec4<f32>,
+    pad_w1: vec4<f32>,
 }
 @group(0) @binding(9) var water_tex: texture_2d<f32>;
 @group(0) @binding(10) var<uniform> wu: WaterUniforms;
@@ -1195,26 +1206,142 @@ fn eval_principled_bsdf(mat: Material, surf: SurfaceEval, wo: vec3<f32>, wi: vec
 }
 
 // ============================================================================
-// Nishita Physical Sky
+// Nishita Physical Sky + Blender Volumetric Cloud Shell + Real Cloud Shadows
 // ============================================================================
-fn eval_nishita_sky(rd: vec3<f32>, include_sun_disk: bool) -> vec3<f32> {
+const CLOUD_BOT_KM: f32 = 0.42;
+const CLOUD_TOP_KM: f32 = 1.08;
+
+fn cloud_sample(p_km: vec3<f32>, detail: bool) -> f32 {
+    let h = clamp((p_km.y - CLOUD_BOT_KM) / (CLOUD_TOP_KM - CLOUD_BOT_KM), 0.0, 1.0);
+    if (h <= 0.001 || h >= 0.999) { return 0.0; }
+    // Flat cumulus base, billowing cauliflower tops
+    let h_grad = smoothstep(0.0, 0.16, h) * smoothstep(1.0, 0.36, h);
+    let wind_off = vec3<f32>(wu.wind_x, 0.0, wu.wind_z) * (wu.cloud_time * 0.014);
+    let q = p_km * vec3<f32>(0.52, 0.78, 0.52) + wind_off;
+    let n1 = fast_noise3(q);
+    let n2 = fast_noise3(q * 2.13 + vec3<f32>(4.7, 1.9, 8.3));
+    var shape = n1 * 0.66 + n2 * 0.34;
+    // Perlin-Worley billowy tuft shaping
+    let billow = 1.0 - abs(fast_noise3(q * 1.48 + vec3<f32>(11.2, 3.4, 2.7)) * 2.0 - 1.0);
+    shape = mix(shape, shape * (0.64 + 0.58 * billow), 0.55);
+    let cov = clamp(wu.cloud_coverage, 0.0, 1.0);
+    let thresh = mix(0.84, 0.22, cov);
+    var d = smoothstep(thresh, min(thresh + 0.30, 0.99), shape * (0.76 + 0.42 * h_grad)) * h_grad;
+    if (detail && d > 0.005) {
+        let wisp = fast_noise3(q * 5.2 + wind_off * 1.45 + vec3<f32>(0.0, h * 1.6, 0.0));
+        d = max(d - (1.0 - wisp) * 0.22 * (1.0 - cov * 0.45), 0.0);
+    }
+    return d * wu.cloud_density;
+}
+
+// Physical cloud-layer shadow attenuation on direct sunlight & solar god-rays
+fn cloud_sun_transmittance(p_world: vec3<f32>, sun_dir: vec3<f32>) -> f32 {
+    if (wu.cloud_coverage <= 0.01 || sun_dir.y <= 0.02) { return 1.0; }
+    let t_c = clamp((0.68 - p_world.y * 0.001) / max(sun_dir.y, 0.08), 0.0, 10.0);
+    let p_c = p_world * 0.001 + sun_dir * t_c;
+    let d_c = cloud_sample(p_c, false);
+    let overcast_floor = mix(1.0, 0.14, clamp(wu.cloud_coverage * (0.55 + 0.45 * wu.cloud_darkness), 0.0, 1.0));
+    return clamp(exp(-d_c * 2.6) * overcast_floor, 0.05, 1.0);
+}
+
+fn eval_nishita_sky_ex(rd: vec3<f32>, include_sun_disk: bool, bounce: u32, jitter: f32) -> vec3<f32> {
     if ((u.light_mask & 1u) == 0u || u.sky_strength <= 0.001) { return vec3<f32>(0.0); }
     let elev = max(rd.y, 0.0);
     let sun_y = clamp(u.sun_dir.y, 0.02, 1.0);
     let cos_gamma = dot(rd, u.sun_dir);
-    let zenith = mix(vec3<f32>(0.10, 0.20, 0.44), vec3<f32>(0.22, 0.44, 0.88), pow(sun_y, 0.45));
-    let horizon = mix(vec3<f32>(0.85, 0.62, 0.42), vec3<f32>(0.76, 0.86, 0.98), pow(sun_y, 0.35));
+    let zenith_clear = mix(vec3<f32>(0.10, 0.20, 0.44), vec3<f32>(0.22, 0.44, 0.88), pow(sun_y, 0.45));
+    let horizon_clear = mix(vec3<f32>(0.85, 0.62, 0.42), vec3<f32>(0.76, 0.86, 0.98), pow(sun_y, 0.35));
+    // Overcast & storm atmospheric shift (desaturates zenith & cools horizon under heavy storm clouds)
+    let ov = clamp(wu.cloud_coverage * (0.35 + 0.65 * wu.cloud_darkness), 0.0, 1.0);
+    let storm_zen = mix(vec3<f32>(0.28, 0.33, 0.40), vec3<f32>(0.11, 0.14, 0.20), wu.cloud_darkness);
+    let storm_hor = mix(vec3<f32>(0.48, 0.52, 0.57), vec3<f32>(0.22, 0.26, 0.32), wu.cloud_darkness);
+    let zenith = mix(zenith_clear, storm_zen, ov * 0.85);
+    let horizon = mix(horizon_clear, storm_hor, ov * 0.82);
     let rayleigh = mix(horizon, zenith, pow(elev, 0.42));
     let g = 0.78;
     let mie = (1.0 - g * g) / max(4.0 * PI * pow(1.0 + g * g - 2.0 * g * cos_gamma, 1.5), 1e-4);
-    var sky = (rayleigh + u.sun_color * (mie * 0.042)) * u.sky_strength;
-    if (rd.y < 0.0) { sky = mix(horizon * 0.42, vec3<f32>(0.12, 0.125, 0.13), min(-rd.y * 4.0, 1.0)) * u.sky_strength; }
+    var sky = (rayleigh + u.sun_color * (mie * 0.042 * (1.0 - ov * 0.82))) * u.sky_strength;
+    if (rd.y < 0.0) {
+        sky = mix(horizon * 0.42, vec3<f32>(0.10, 0.11, 0.12), min(-rd.y * 4.0, 1.0)) * u.sky_strength;
+    }
+
+    // Physical Volumetric Cloud Shell (Blender Principled Volume parity: Beer-Powder + Dual-Lobe HG + Self-Shadow!)
+    var cloud_trans = 1.0;
+    if (wu.cloud_coverage > 0.01 && rd.y > 0.015) {
+        // Curved atmospheric shell intersection (avoids harsh flat horizon cutoffs)
+        let r_e = 6371.0;
+        let b_y = max(rd.y, 0.025);
+        let t0 = (sqrt(r_e * r_e * b_y * b_y + 2.0 * r_e * CLOUD_BOT_KM) - r_e * b_y);
+        let t1 = (sqrt(r_e * r_e * b_y * b_y + 2.0 * r_e * CLOUD_TOP_KM) - r_e * b_y);
+        let t_max_c = min(t1, 14.0);
+        if (t0 < t_max_c) {
+            let is_primary = bounce == 0u;
+            let steps = select(3u, 10u, is_primary);
+            let ds = (t_max_c - t0) / f32(steps);
+            let phase = mix(hg_phase(cos_gamma, 0.72), hg_phase(cos_gamma, -0.22), 0.28) * 4.0 * PI;
+            // Cloud top & underside ambient lighting (warm golden glow at sunset, cool slate in storms)
+            let warm_sunset = 1.0 - smoothstep(0.08, 0.42, sun_y);
+            let top_amb = mix(vec3<f32>(0.55, 0.66, 0.84), vec3<f32>(0.24, 0.28, 0.36), wu.cloud_darkness) * u.sky_strength;
+            let bot_amb_clear = mix(vec3<f32>(0.24, 0.29, 0.38), vec3<f32>(0.78, 0.40, 0.22), warm_sunset * 0.75);
+            let bot_amb = mix(bot_amb_clear, vec3<f32>(0.09, 0.11, 0.15), wu.cloud_darkness) * u.sky_strength;
+            let sun_e = u.sun_color * (u.sun_strength * u.sky_strength * 0.19 * (1.0 - 0.62 * wu.cloud_darkness));
+
+            var cloud_rad = vec3<f32>(0.0);
+            var t_cur = t0 + ds * clamp(jitter, 0.0, 0.99);
+            for (var i = 0u; i < steps; i = i + 1u) {
+                let p_km = u.cam_pos * 0.001 + rd * t_cur;
+                // Account for Earth curvature drop at distance
+                let p_curved = vec3<f32>(p_km.x, p_km.y - (t_cur * t_cur) / (2.0 * r_e), p_km.z);
+                let d = cloud_sample(p_curved, is_primary);
+                if (d > 0.002) {
+                    let h = clamp((p_curved.y - CLOUD_BOT_KM) / (CLOUD_TOP_KM - CLOUD_BOT_KM), 0.0, 1.0);
+                    // 1-2 step sun-direction optical depth for crisp sunlit tops & moody undersides
+                    let d_s1 = cloud_sample(p_curved + u.sun_dir * 0.18, false);
+                    var tau_sun = d_s1 * 1.15;
+                    if (is_primary) {
+                        let d_s2 = cloud_sample(p_curved + u.sun_dir * 0.48, false);
+                        tau_sun += d_s2 * 1.85;
+                    }
+                    // Two-octave multiple scattering + Beer-Powder edge darkening
+                    let atten_sun = max(exp(-tau_sun), 0.36 * exp(-tau_sun * 0.24));
+                    let powder = mix(1.0, 1.0 - 0.50 * exp(-d * ds * 9.0), 0.62);
+                    var scatter = sun_e * (atten_sun * powder * phase) + mix(bot_amb, top_amb, clamp(h * 1.2, 0.0, 1.0));
+                    // Storm sheet-lightning glowing inside dense cloud cores
+                    if (wu.lightning_flash > 0.005) {
+                        let bolt_loc = smoothstep(0.12, 0.65, d) * smoothstep(0.35, 0.95, fast_noise3(p_curved * 0.8 + vec3<f32>(wu.cloud_time * 0.1)));
+                        scatter += vec3<f32>(0.70, 0.84, 1.45) * (wu.lightning_flash * (1.2 + 5.5 * bolt_loc));
+                    }
+                    let sigma_t = d * 4.4;
+                    let step_t = exp(-sigma_t * ds);
+                    cloud_rad += cloud_trans * scatter * (1.0 - step_t);
+                    cloud_trans *= step_t;
+                    if (cloud_trans < 0.025) { break; }
+                }
+                t_cur += ds;
+            }
+            // Aerial perspective fade near distant horizon
+            let aerial = exp(-max(t0 - 1.5, 0.0) * 0.14);
+            let horizon_mist = horizon * u.sky_strength;
+            let cloud_final = mix(horizon_mist * (1.0 - cloud_trans), cloud_rad, aerial);
+            sky = sky * cloud_trans + cloud_final;
+        }
+    }
+
+    // Distant sheet-lightning sky-dome flash during thunderstorms
+    if (wu.lightning_flash > 0.005) {
+        sky += vec3<f32>(0.55, 0.70, 1.20) * (wu.lightning_flash * 0.42 * (0.4 + 0.6 * elev));
+    }
+
     if (include_sun_disk && u.sun_strength > 0.0 && cos_gamma >= u.sun_cos_half_angle) {
         let solid_angle = TWO_PI * (1.0 - u.sun_cos_half_angle);
         let mu = sqrt(max(0.0, (cos_gamma - u.sun_cos_half_angle) / max(1.0 - u.sun_cos_half_angle, 1e-6)));
-        sky += u.sun_color * (u.sun_strength * u.sky_strength * (0.45 + 0.55 * mu) / max(solid_angle, 1e-6));
+        sky += u.sun_color * (u.sun_strength * u.sky_strength * cloud_trans * (0.45 + 0.55 * mu) / max(solid_angle, 1e-6));
     }
     return sky;
+}
+
+fn eval_nishita_sky(rd: vec3<f32>, include_sun_disk: bool) -> vec3<f32> {
+    return eval_nishita_sky_ex(rd, include_sun_disk, 1u, 0.5);
 }
 
 fn power_heuristic(pdf_a: f32, pdf_b: f32) -> f32 {
@@ -1393,7 +1520,8 @@ fn sample_direct_lighting_turbo(
             let solid_angle = TWO_PI * (1.0 - u.sun_cos_half_angle);
             let pdf_light = 1.0 / max(solid_angle, 1e-6);
             let mis_w = power_heuristic(pdf_light, eval.pdf);
-            Lo += eval.f * (u.sun_color * sun_tint * (sun_scale * u.sun_strength * u.sky_strength / max(solid_angle, 1e-6))) * (ndotl * mis_w / pdf_light)
+            let c_trans = cloud_sun_transmittance(ro, wi_air);
+            Lo += eval.f * (u.sun_color * sun_tint * (sun_scale * c_trans * u.sun_strength * u.sky_strength / max(solid_angle, 1e-6))) * (ndotl * mis_w / pdf_light)
                 * exp(-fog_tau(ro, wi_air, wu.fog_domain, max(u.pad_u1, 0.0)));
         }
     }
@@ -1587,7 +1715,7 @@ fn eval_volumetric_inscatter(
     if (take_sun) {
         if (!trace_occluded(p_v, u.sun_dir, 1e20)) {
             let phase = hg_phase(dot(rd, u.sun_dir), g);
-            let t_sun = exp(-fog_tau(p_v, u.sun_dir, wu.fog_domain, vol_density));
+            let t_sun = exp(-fog_tau(p_v, u.sun_dir, wu.fog_domain, vol_density)) * cloud_sun_transmittance(p_v, u.sun_dir);
             let e_sun = u.sun_color * (u.sun_strength * u.sky_strength);
             let sun_in = e_sun * albedo * (rho_v * phase * t_cam * t_sun * t_seg);
             vol += min(sun_in, vec3<f32>(6.0)) * w_sun;
@@ -1664,6 +1792,142 @@ fn eval_volumetric_inscatter(
 }
 
 // ============================================================================
+// Physically-Based Rain Weather: Outdoor Surface Wetness, Mirror Puddles & 3D Rain Streaks
+// ============================================================================
+struct WetResult {
+    surf: SurfaceEval,
+    rippling: bool,
+}
+
+fn apply_weather_wetness(mat: Material, surf_in: SurfaceEval, hit: Hit, check_sky: bool) -> WetResult {
+    var res: WetResult;
+    res.surf = surf_in;
+    res.rippling = false;
+    if (wu.wetness <= 0.01) { return res; }
+    // Skip emissives, glass/water, pure metals, and Backrooms indoor wallpaper/carpet/ceiling
+    let pt = mat.proc_type;
+    if (mat.emission_strength > 0.0 || mat.transmission_weight >= 0.4 || mat.metallic >= 0.75 || pt == 6u || pt == 7u || pt == 8u || pt == 10u) {
+        return res;
+    }
+    if (hit.ng.y < -0.15) { return res; }
+
+    // Exact outdoor sky-exposure check so roofed interiors stay dry while courtyards/ruins get soaked
+    if (check_sky) {
+        let sky_dir = select(normalize(vec3<f32>(hit.ng.x * 0.45, 0.90, hit.ng.z * 0.45)), vec3<f32>(0.0, 1.0, 0.0), hit.ng.y > 0.60);
+        if (trace_occluded(hit.pos + hit.ng * 0.04, sky_dir, 1e20)) {
+            return res;
+        }
+    }
+
+    let w = clamp(wu.wetness, 0.0, 1.0);
+    if (hit.ng.y > 0.58) {
+        // Horizontal outdoor ground/stone/plaza: porous darkening + world-space mirror rainwater puddles!
+        let up_fac = smoothstep(0.58, 0.85, hit.ng.y);
+        let pn = fast_fbm2(hit.pos * vec3<f32>(0.42, 0.10, 0.42) + vec3<f32>(1.7, 0.0, 3.1));
+        let puddle = smoothstep(mix(0.76, 0.34, w), mix(0.88, 0.56, w), pn) * up_fac;
+        let damp = w * up_fac;
+        // Water fills surface micro-pores -> reduces diffuse reflectance via internal reflection (~0.54x)
+        res.surf.base_color *= mix(1.0, 0.54, clamp(damp * 0.85 + puddle * 0.15, 0.0, 1.0));
+        res.surf.roughness = mix(res.surf.roughness, 0.16, damp * 0.72);
+        res.surf.roughness = mix(res.surf.roughness, 0.025, puddle);
+        if (puddle > 0.05) {
+            var pnrm = normalize(mix(res.surf.normal, hit.ng, puddle * 0.88));
+            // Animated concentric raindrop ripple rings inside rainwater puddles
+            if (wu.rain_intensity > 0.05 && puddle > 0.18) {
+                let cell_sz = 0.46;
+                let p_xz = vec2<f32>(hit.pos.x, hit.pos.z) / cell_sz;
+                let cid = floor(p_xz);
+                let h1 = fract(sin(dot(cid, vec2<f32>(127.1, 311.7))) * 43758.5453);
+                let h2 = fract(sin(dot(cid, vec2<f32>(269.5, 183.3))) * 43758.5453);
+                let phase = fract(wu.cloud_time * (1.15 + 0.55 * h1) + h2);
+                let center = vec2<f32>(0.22 + 0.56 * h1, 0.22 + 0.56 * h2);
+                let dv = fract(p_xz) - center;
+                let dist = length(dv);
+                let ring_r = phase * 0.44;
+                let band = exp(-abs(dist - ring_r) * 28.0) * (1.0 - phase) * wu.rain_intensity * puddle;
+                if (band > 0.01 && dist > 1e-4) {
+                    let slope = sin((dist - ring_r) * 62.0) * band * 0.22;
+                    let dir2 = dv / dist;
+                    pnrm = normalize(pnrm + vec3<f32>(dir2.x * slope, 0.0, dir2.y * slope));
+                    res.rippling = true;
+                }
+            }
+            res.surf.normal = pnrm;
+        }
+    } else {
+        // Vertical exterior walls: damp darkening + rain-streaked specular sheen
+        let streak_n = fast_noise3(vec3<f32>(hit.pos.x * 3.5, hit.pos.y * 0.45, hit.pos.z * 3.5));
+        let damp_w = w * mix(0.45, 0.95, streak_n);
+        res.surf.base_color *= mix(1.0, 0.72, damp_w);
+        res.surf.roughness = mix(res.surf.roughness, 0.20, damp_w * 0.60);
+    }
+    return res;
+}
+
+// 3D depth-layered slanted physical rain streaks (sky-occluded so rain NEVER falls indoors!)
+fn eval_rain_streaks(ro: vec3<f32>, rd: vec3<f32>, t_hit: f32) -> vec4<f32> {
+    if (wu.rain_intensity <= 0.02) { return vec4<f32>(0.0); }
+    let r_int = clamp(wu.rain_intensity, 0.0, 1.0);
+    let depths = array<f32, 3>(2.1, 4.7, 9.2);
+    let freqs = array<f32, 3>(7.5, 5.2, 3.6);
+    let speeds = array<f32, 3>(11.5, 13.0, 14.5);
+    var total_rad = vec3<f32>(0.0);
+    var hit_any = 0.0;
+
+    for (var i = 0u; i < 3u; i = i + 1u) {
+        let d = depths[i];
+        if (d >= t_hit - 0.15) { continue; }
+        let p = ro + rd * d;
+        // Slant rain streaks with wind
+        let ps = vec3<f32>(p.x - wu.wind_x * p.y * 0.055, p.y, p.z - wu.wind_z * p.y * 0.055);
+        // Project onto camera-facing horizontal coordinate + depth bucket for thin crisp streaks
+        let f = freqs[i];
+        let gx = ps.x * f + ps.z * (f * 0.73);
+        let col_id = floor(gx);
+        let cell_x = fract(gx) - 0.5;
+        let h_col = fract(sin(col_id * 127.1 + f32(i) * 311.7) * 43758.5453);
+        let h_col2 = fract(sin(col_id * 269.5 + f32(i) * 183.3) * 43758.5453);
+        // Probability of an active raindrop column scales with rain_intensity
+        if (h_col > mix(0.10, 0.62, r_int)) { continue; }
+        let jitter_x = (h_col2 - 0.5) * 0.65;
+        let dx = abs(cell_x - jitter_x);
+        let streak_w = 0.042;
+        if (dx > streak_w) { continue; }
+        let gy = (ps.y + wu.cloud_time * speeds[i] + h_col2 * 19.0) * 0.68;
+        let fy = fract(gy);
+        let drop_id = floor(gy);
+        let h_drop = fract(sin(col_id * 91.7 + drop_id * 419.2 + f32(i) * 57.1) * 43758.5453);
+        if (h_drop > mix(0.18, 0.72, r_int)) { continue; }
+        let v_len = mix(0.22, 0.42, h_col);
+        if (fy > v_len) { continue; }
+        let alpha_x = 1.0 - smoothstep(0.0, streak_w, dx);
+        let alpha_y = smoothstep(0.0, 0.04, fy) * (1.0 - smoothstep(0.04, v_len, fy));
+        let alpha = alpha_x * alpha_y * (0.28 + 0.42 * r_int) * (1.0 - f32(i) * 0.22);
+        if (alpha <= 0.015) { continue; }
+        // Exact sky-visibility check ONLY for the ~2-4% of pixels that intersect a raindrop!
+        if (trace_occluded(p, vec3<f32>(0.0, 1.0, 0.0), 1e20)) { continue; }
+
+        // Shade raindrop: cool sky reflection + lightning glint + nearby warm point lights (braziers/lamps!)
+        var drop_col = vec3<f32>(0.55, 0.64, 0.78) * (0.45 + 0.55 * u.sky_strength)
+            + vec3<f32>(0.75, 0.88, 1.45) * (wu.lightning_flash * 1.4);
+        if (u.num_lights > 0u) {
+            for (var li = 0u; li < min(u.num_lights, 8u); li = li + 1u) {
+                let L = lights[li];
+                if ((L.group_mask & u.light_mask) == 0u) { continue; }
+                let dl = L.position - p;
+                let dist2 = dot(dl, dl);
+                if (dist2 < 64.0) {
+                    drop_col += L.color * (L.power * 0.018 / max(dist2, 0.4));
+                }
+            }
+        }
+        total_rad += drop_col * alpha;
+        hit_any = 1.0;
+    }
+    return vec4<f32>(min(total_rad, vec3<f32>(4.5)), hit_any);
+}
+
+// ============================================================================
 // Main Turbo Progressive Path Tracer
 // ============================================================================
 @compute @workgroup_size(8, 8, 1)
@@ -1678,10 +1942,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Pixels whose light path touched animating water keep a short rolling window; every other pixel keeps
     // converging with its own exact 1/N weight -> static walls stay clean while only the water stays alive.
     let water_dyn = (u32(max(u.pad_u0, 0.0) + 0.5) & 8u) != 0u;
+    let rain_live = wu.rain_intensity > 0.02 || wu.lightning_flash > 0.01;
     let g_prev_w = gbuf[px_idx].w;
     let n_acc = select(0u, g_prev_w >> 8u, u.sample_count > spp);
     let px_dyn = (g_prev_w & 2u) != 0u;
-    let allow_skip = !(water_dyn && px_dyn);
+    let allow_skip = !(water_dyn && (px_dyn || rain_live));
 
     // Deterministic Sky Early-Skip: pure sky pixels converge after 4 AA samples (saves 30-40% rays in open worlds!)
     if (allow_skip && u.adaptive_threshold > 0.0 && n_acc >= 4u && u.aperture_radius <= 1e-5) {
@@ -1751,7 +2016,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             alb = clamp(eval_nishita_sky(rd, true), vec3<f32>(0.0), vec3<f32>(1.0));
         } else {
             let mat = materials[hit.mat_id];
-            let surf = eval_procedural_surface(mat, hit.pos, hit.ns, 0u);
+            var surf = eval_procedural_surface(mat, hit.pos, hit.ns, 0u);
+            if (wu.wetness > 0.01) {
+                let wr = apply_weather_wetness(mat, surf, hit, true);
+                surf = wr.surf;
+            }
             alb = clamp(select(surf.base_color, mat.emission_color, mat.emission_strength > 0.0), vec3<f32>(0.0), vec3<f32>(1.0));
             nrm = select(hit.ng, surf.normal, dot(surf.normal, -rd) >= 0.02);
             dep = min(hit.t, 100.0);
@@ -1851,9 +2120,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 // Exact Beer-Lambert extinction along the primary viewing ray (analytic height-fog optical depth)
                 throughput *= exp(-fog_tau(ro, rd, t_seg, vol_density));
             }
+            // Primary-ray 3D physical falling rain streaks (outdoor-only via sky-occlusion!)
+            if (bounce == 0u && wu.rain_intensity > 0.02) {
+                let t_rain = select(hit.t, 15.0, hit.mat_id == 0xFFFFFFFFu);
+                let rs = eval_rain_streaks(ro, rd, t_rain);
+                if (rs.w > 0.5) {
+                    vol_rad += rs.rgb;
+                    touched_water = true;
+                }
+            }
 
             if (hit.mat_id == 0xFFFFFFFFu) {
-                var sky_col = eval_nishita_sky(rd, prev_was_specular);
+                var sky_col = eval_nishita_sky_ex(rd, prev_was_specular, bounce, qmc_vol.y);
                 let sky_contrib = clamp_indirect_contrib(throughput * sky_col, bounce, prev_was_specular && bounce <= 1u);
                 rad += sky_contrib;
                 if (cache_recording) { cache_rad += clamp_indirect_contrib(cache_tp * sky_col, bounce, false); }
@@ -1871,6 +2149,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // bounces merely hit the pool keep full per-pixel convergence (their change is tiny and low-frequency).
             if (mat.proc_type == 10u && (bounce == 0u || prev_was_specular)) { touched_water = true; }
             var surf = eval_procedural_surface(mat, hit.pos, hit.ns, bounce);
+            if (bounce == 0u && wu.wetness > 0.01) {
+                let wr = apply_weather_wetness(mat, surf, hit, true);
+                surf = wr.surf;
+                if (wr.rippling) { touched_water = true; }
+            }
             if (!prev_was_specular && u.filter_glossy > 0.0 && mat.transmission_weight < 0.5) {
                 surf.roughness = max(surf.roughness, u.filter_glossy);
             }
@@ -1914,9 +2197,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                         }
                     }
                 } else if (bounce == 1u) {
-                    // During fast real-time motion/handoff, query jittered room-scale GI (skip tight <0.55m AO creases!)
-                    if ((cb_motion || u.sample_count <= 2u) && !prev_was_specular && hit.t >= 0.55) {
-                        let cq = cache_lookup_jittered(hit.pos, hit.ng, select(24u, 16u, cb_motion), &seed);
+                    // Crimson Desert / BlackSpace Radiance-Cache-First Hybrid:
+                    // During motion, early settle frames (1..4), or live rain, query the world-space GI cache on 85%
+                    // of bounce-1 paths (skipping tight <0.45m AO creases so contact shadows stay 100% real!),
+                    // while 15% keep tracing full multi-bounce paths to continuously train the live GI cache!
+                    let fast_gi = cb_motion || u.sample_count <= 4u || (water_dyn && rain_live);
+                    if (fast_gi && !prev_was_specular && hit.t >= 0.45 && rand_f32(&seed) < 0.85) {
+                        let cq = cache_lookup_jittered(hit.pos, hit.ng, select(20u, 12u, cb_motion), &seed);
                         if (cq.found) {
                             rad += throughput * cq.rad;
                             if (guide_recording) { guide_rad += guide_tp * cq.rad; }
@@ -2168,9 +2455,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             first_demod | select(0u, 2u, touched_water) | (spp << 8u),
         );
     } else {
-        // Per-pixel exact 1/N weight; live-water pixels keep a 3-frame rolling window while the water animates
+        // Per-pixel exact 1/N weight; live-water/rain/puddle pixels keep a short rolling window while animating
         var n_new = n_acc + spp;
-        if (water_dyn && touched_water) { n_new = min(n_new, 3u * spp); }
+        if (water_dyn && (touched_water || (px_dyn && rain_live) || wu.lightning_flash > 0.01)) {
+            n_new = min(n_new, select(3u * spp, 2u * spp, touched_water && rain_live));
+        }
         let prev = accum_buf[px_idx];
         let w = f32(spp) / f32(n_new);
         accum_buf[px_idx] = vec4<f32>(mix(prev.rgb, sample_radiance, w), mix(prev.a, sample_l2, w));

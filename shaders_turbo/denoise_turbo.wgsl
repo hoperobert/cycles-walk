@@ -25,11 +25,11 @@ struct DenoiseParams {
 @group(0) @binding(3) var<storage, read_write> dst_f16: array<vec2<u32>>;
 @group(0) @binding(4) var<storage, read> src_f16: array<vec2<u32>>;
 
-// On-chip GPU Shared SRAM (~3.8 KB per 64-thread strip — well within WebGPU 16 KB minimum!)
-var<workgroup> sh_v: array<vec3<f32>, 72>;  // radiance or demodulated lighting
-var<workgroup> sh_n: array<vec3<f32>, 72>;  // surface normal
-var<workgroup> sh_a: array<vec3<f32>, 72>;  // surface albedo
-var<workgroup> sh_dm: array<vec3<f32>, 72>; // (depth, demod_flag, eff_spp)
+// On-chip GPU Shared SRAM (~4.3 KB per 64-thread strip with +-8px halo — well within WebGPU 16 KB minimum!)
+var<workgroup> sh_v: array<vec3<f32>, 80>;  // radiance or demodulated lighting
+var<workgroup> sh_n: array<vec3<f32>, 80>;  // surface normal
+var<workgroup> sh_a: array<vec3<f32>, 80>;  // surface albedo
+var<workgroup> sh_dm: array<vec3<f32>, 80>; // (depth, demod_flag, eff_spp)
 
 fn luma(c: vec3<f32>) -> f32 {
     return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
@@ -116,13 +116,13 @@ fn pass_h(
     let w_i = i32(params.width);
     let row_y = min(gid.y, params.height - 1u);
     let row_off = row_y * params.width;
-    let base_x = i32(wg_id.x * 64u) - 4;
+    let base_x = i32(wg_id.x * 64u) - 8;
     let lid = lid_v.x;
 
-    // Cooperative load: 64 threads load 72 contiguous pixels ONCE from global VRAM into on-chip SRAM!
+    // Cooperative load: 64 threads load 80 contiguous pixels ONCE from global VRAM into on-chip SRAM!
     let sx0 = u32(clamp(base_x + i32(lid), 0, w_i - 1));
     load_into_shared_f32(lid, row_off + sx0);
-    if (lid < 8u) {
+    if (lid < 16u) {
         let sx1 = u32(clamp(base_x + i32(lid + 64u), 0, w_i - 1));
         load_into_shared_f32(lid + 64u, row_off + sx1);
     }
@@ -130,7 +130,7 @@ fn pass_h(
 
     if (gid.x >= params.width || gid.y >= params.height) { return; }
 
-    let c_slot = lid + 4u;
+    let c_slot = lid + 8u;
     var center_val = sh_v[c_slot];
     let c_n = sh_n[c_slot];
     let c_a = sh_a[c_slot];
@@ -138,20 +138,22 @@ fn pass_h(
     let c_d = c_dm.x;
     let c_demod = c_dm.y;
     let spp_f = max(c_dm.z, 1.0);
-    let t_settle = clamp((spp_f - 1.0) / 9.0, 0.0, 1.0);
-    let offs = array<i32, 7>(-4, -2, -1, 0, 1, 2, 4);
-    let kw_wide = array<f32, 7>(0.09, 0.14, 0.18, 0.18, 0.18, 0.14, 0.09);
-    let kw_tight = array<f32, 7>(0.03, 0.10, 0.22, 0.30, 0.22, 0.10, 0.03);
+    let t_settle = clamp((spp_f - 1.0) / 14.0, 0.0, 1.0);
+    // Multi-scale Crimson-Desert / À-Trous kernel: wide +-8px on low-SPP diffuse irradiance, tight +-3px on glossy/settled!
+    let use_wide = c_demod > 0.5 && spp_f < 18.0;
+    let offs_w = array<i32, 9>(-8, -5, -3, -1, 0, 1, 3, 5, 8);
+    let offs_t = array<i32, 9>(-4, -3, -2, -1, 0, 1, 2, 3, 4);
+    let kw_wide = array<f32, 9>(0.07, 0.11, 0.14, 0.17, 0.18, 0.17, 0.14, 0.11, 0.07);
+    let kw_tight = array<f32, 9>(0.02, 0.05, 0.11, 0.21, 0.32, 0.21, 0.11, 0.05, 0.02);
 
-    // 100% on-chip SRAM energy-preserving firefly clamp:
-    // On eff_spp <= 2.5 (e.g. frame 1), 1-SPP Monte Carlo light paths are right-skewed (many 0s + bright hits),
-    // so only clamp genuine >4.5-sigma fireflies — NEVER chop legitimate bounce energy (eliminates frame-1 dark flick!)
+    // 100% on-chip SRAM energy-preserving firefly clamp + pre-smoothed luma guidance (eliminates 1-SPP salt-and-pepper!)
     var m1 = vec3<f32>(0.0);
     var m2 = vec3<f32>(0.0);
     var cnt = 0.0;
-    for (var k = 0; k < 7; k = k + 1) {
-        if (k == 3) { continue; }
-        let s_slot = u32(i32(c_slot) + offs[k]);
+    for (var k = 0; k < 9; k = k + 1) {
+        if (k == 4) { continue; }
+        let off = select(offs_t[k], offs_w[k], use_wide);
+        let s_slot = u32(i32(c_slot) + off);
         let s_dm = sh_dm[s_slot];
         if (abs(c_demod - s_dm.y) < 0.5 && dot(c_n, sh_n[s_slot]) > 0.85 && abs(c_d - s_dm.x) < max(0.12 * c_d, 0.10)) {
             let v = sh_v[s_slot];
@@ -160,9 +162,13 @@ fn pass_h(
             cnt += 1.0;
         }
     }
+    var guide_val = center_val;
     if (cnt >= 2.0) {
         let mean = m1 / cnt;
         let std_v = sqrt(max(m2 / cnt - mean * mean, vec3<f32>(0.0)));
+        if (c_demod > 0.5) {
+            guide_val = mix(mean, center_val, t_settle);
+        }
         if (spp_f <= 2.5) {
             let ff_hi = max(mean * 3.5 + std_v * 3.0, mean + std_v * 4.5) + vec3<f32>(0.25);
             center_val = min(center_val, ff_hi);
@@ -173,18 +179,19 @@ fn pass_h(
         }
     }
 
-    let sigma_c = select(2.1 / sqrt(spp_f) + 0.18, 3.2 / pow(spp_f, 0.45) + 0.22, c_demod > 0.5);
-    let sigma_d = max(0.09 * c_d, 0.07);
-    let center_l = log2(luma(center_val) + 0.05);
+    let sigma_c = select(2.2 / sqrt(spp_f) + 0.18, 4.4 / pow(spp_f, 0.42) + 0.28, c_demod > 0.5);
+    let sigma_d = max(0.08 * c_d, 0.06);
+    let center_l = log2(luma(guide_val) + 0.05);
 
-    let kw_c = mix(kw_wide[3], kw_tight[3], t_settle);
+    let kw_c = mix(kw_wide[4], kw_tight[4], t_settle);
     var sum_c = center_val * kw_c;
     var sum_w = kw_c;
 
-    // 100% on-chip SRAM 7-tap bilateral filter!
-    for (var k = 0; k < 7; k = k + 1) {
-        if (k == 3) { continue; }
-        let s_slot = u32(i32(c_slot) + offs[k]);
+    // 100% on-chip SRAM 9-tap multi-scale bilateral filter!
+    for (var k = 0; k < 9; k = k + 1) {
+        if (k == 4) { continue; }
+        let off = select(offs_t[k], offs_w[k], use_wide);
+        let s_slot = u32(i32(c_slot) + off);
         let kw = mix(kw_wide[k], kw_tight[k], t_settle);
         let w = kw * edge_weight_sh(c_n, c_a, c_d, c_demod, center_l, s_slot, sigma_c, sigma_d);
         sum_c += sh_v[s_slot] * w;
@@ -203,12 +210,12 @@ fn pass_v(
 ) {
     let h_i = i32(params.height);
     let col_x = min(gid.x, params.width - 1u);
-    let base_y = i32(wg_id.y * 64u) - 4;
+    let base_y = i32(wg_id.y * 64u) - 8;
     let lid = lid_v.y;
 
     let sy0 = u32(clamp(base_y + i32(lid), 0, h_i - 1));
     load_into_shared_f16(lid, sy0 * params.width + col_x);
-    if (lid < 8u) {
+    if (lid < 16u) {
         let sy1 = u32(clamp(base_y + i32(lid + 64u), 0, h_i - 1));
         load_into_shared_f16(lid + 64u, sy1 * params.width + col_x);
     }
@@ -216,7 +223,7 @@ fn pass_v(
 
     if (gid.x >= params.width || gid.y >= params.height) { return; }
 
-    let c_slot = lid + 4u;
+    let c_slot = lid + 8u;
     let center_val = sh_v[c_slot];
     let c_n = sh_n[c_slot];
     let c_a = sh_a[c_slot];
@@ -224,22 +231,25 @@ fn pass_v(
     let c_d = c_dm.x;
     let c_demod = c_dm.y;
     let spp_f = max(c_dm.z, 1.0);
-    let t_settle = clamp((spp_f - 1.0) / 9.0, 0.0, 1.0);
-    let offs = array<i32, 7>(-4, -2, -1, 0, 1, 2, 4);
-    let kw_wide = array<f32, 7>(0.09, 0.14, 0.18, 0.18, 0.18, 0.14, 0.09);
-    let kw_tight = array<f32, 7>(0.03, 0.10, 0.22, 0.30, 0.22, 0.10, 0.03);
+    let t_settle = clamp((spp_f - 1.0) / 14.0, 0.0, 1.0);
+    let use_wide = c_demod > 0.5 && spp_f < 18.0;
+    let offs_w = array<i32, 9>(-8, -5, -3, -1, 0, 1, 3, 5, 8);
+    let offs_t = array<i32, 9>(-4, -3, -2, -1, 0, 1, 2, 3, 4);
+    let kw_wide = array<f32, 9>(0.07, 0.11, 0.14, 0.17, 0.18, 0.17, 0.14, 0.11, 0.07);
+    let kw_tight = array<f32, 9>(0.02, 0.05, 0.11, 0.21, 0.32, 0.21, 0.11, 0.05, 0.02);
 
-    let sigma_c = select(2.1 / sqrt(spp_f) + 0.18, 3.2 / pow(spp_f, 0.45) + 0.22, c_demod > 0.5);
-    let sigma_d = max(0.09 * c_d, 0.07);
+    let sigma_c = select(2.2 / sqrt(spp_f) + 0.18, 4.4 / pow(spp_f, 0.42) + 0.28, c_demod > 0.5);
+    let sigma_d = max(0.08 * c_d, 0.06);
     let center_l = log2(luma(center_val) + 0.05);
 
-    let kw_c = mix(kw_wide[3], kw_tight[3], t_settle);
+    let kw_c = mix(kw_wide[4], kw_tight[4], t_settle);
     var sum_c = center_val * kw_c;
     var sum_w = kw_c;
 
-    for (var k = 0; k < 7; k = k + 1) {
-        if (k == 3) { continue; }
-        let s_slot = u32(i32(c_slot) + offs[k]);
+    for (var k = 0; k < 9; k = k + 1) {
+        if (k == 4) { continue; }
+        let off = select(offs_t[k], offs_w[k], use_wide);
+        let s_slot = u32(i32(c_slot) + off);
         let kw = mix(kw_wide[k], kw_tight[k], t_settle);
         let w = kw * edge_weight_sh(c_n, c_a, c_d, c_demod, center_l, s_slot, sigma_c, sigma_d);
         sum_c += sh_v[s_slot] * w;

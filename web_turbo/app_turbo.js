@@ -88,6 +88,7 @@ async function main() {
   const fixedScale = params.has('scale') ? parseFloat(params.get('scale')) : null;
   const targetSpp = params.has('spp') ? parseInt(params.get('spp'), 10) : 0;
   const initViewTransform = params.has('vt') ? parseInt(params.get('vt'), 10) : 0;
+  const initWeatherParam = (params.get('weather') || '').toLowerCase();
 
   if (!navigator.gpu) {
     setStatus('WebGPU not supported in this browser.');
@@ -304,7 +305,7 @@ async function main() {
   const waterTexB = device.createTexture({ label: 'WaterSimB', size: [WATER_RES, WATER_RES], format: 'rgba32float', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
   const waterViewA = waterTexA.createView();
   const waterViewB = waterTexB.createView();
-  const waterUniBuf = device.createBuffer({ size: 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  const waterUniBuf = device.createBuffer({ size: 128, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   const simUniBufs = [0, 1, 2].map(() => device.createBuffer({ size: 32 + 16 * 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }));
   const simScratch = new ArrayBuffer(32 + 16 * 16);
   const simU32 = new Uint32Array(simScratch);
@@ -334,6 +335,31 @@ async function main() {
     9: [0.014, 0.65, 0.06, 0.0, [0.97, 0.96, 0.93]],
   };
   const fog = { density: 0, g: 0.6, falloff: 0, baseY: 0, color: [1, 1, 1], domain: 30 };
+
+  // Blender Physical Weather & Volumetric Cloud Presets
+  const WEATHER_ORDER = ['clear', 'cloudy', 'golden', 'rain', 'storm'];
+  const WEATHER_PRESETS = {
+    clear:  { label: 'Clear Sky',     cov: 0.00, dens: 1.00, dark: 0.00, rain: 0.00, wet: 0.00, wx: 2.0,  wz: 0.8, lightning: false, sunEl: null, fogMin: 0.000, fogCol: null },
+    cloudy: { label: 'Partly Cloudy', cov: 0.54, dens: 1.25, dark: 0.10, rain: 0.00, wet: 0.00, wx: 4.5,  wz: 1.8, lightning: false, sunEl: null, fogMin: 0.003, fogCol: null },
+    golden: { label: 'Golden Hour',   cov: 0.52, dens: 1.18, dark: 0.08, rain: 0.00, wet: 0.14, wx: 3.0,  wz: 1.2, lightning: false, sunEl: 13,   fogMin: 0.010, fogCol: [1.00, 0.88, 0.74] },
+    rain:   { label: 'Overcast Rain', cov: 0.88, dens: 1.55, dark: 0.62, rain: 0.68, wet: 0.82, wx: 6.5,  wz: 2.5, lightning: false, sunEl: null, fogMin: 0.016, fogCol: [0.78, 0.84, 0.92] },
+    storm:  { label: 'Thunderstorm',  cov: 0.96, dens: 1.85, dark: 0.92, rain: 1.00, wet: 1.00, wx: 11.0, wz: 4.5, lightning: true,  sunEl: null, fogMin: 0.022, fogCol: [0.64, 0.72, 0.84] },
+  };
+  const weather = {
+    preset: 'cloudy',
+    cloudCoverage: 0.54,
+    cloudDensity: 1.25,
+    cloudDarkness: 0.10,
+    cloudTime: 12.0,
+    rain: 0.0,
+    wetness: 0.0,
+    windX: 4.5,
+    windZ: 1.8,
+    lightning: false,
+    lightningFlash: 0.0,
+    nextLightningAt: performance.now() + 3800,
+  };
+
   function applyFogPreset(lvl) {
     const p = FOG_PRESETS[lvl] || FOG_PRESETS[0];
     fog.density = p[0]; fog.g = p[1]; fog.falloff = p[2]; fog.baseY = p[3]; fog.color = p[4];
@@ -341,6 +367,23 @@ async function main() {
       $('rng-fog').value = String(fog.density); $('val-fog').textContent = fog.density.toFixed(3);
       $('rng-fogg').value = String(fog.g); $('val-fogg').textContent = fog.g.toFixed(2);
       $('rng-fogh').value = String(fog.falloff); $('val-fogh').textContent = fog.falloff.toFixed(2);
+    }
+  }
+
+  function syncWeatherUI() {
+    document.querySelectorAll('[data-weather]').forEach((b) => {
+      b.classList.toggle('active', b.dataset.weather === weather.preset);
+    });
+    if ($('rng-clouds')) {
+      $('rng-clouds').value = String(weather.cloudCoverage);
+      $('val-clouds').textContent = `${Math.round(weather.cloudCoverage * 100)}%`;
+      $('rng-rain').value = String(weather.rain);
+      $('val-rain').textContent = `${Math.round(weather.rain * 100)}%`;
+      $('rng-wet').value = String(weather.wetness);
+      $('val-wet').textContent = `${Math.round(weather.wetness * 100)}%`;
+    }
+    if ($('m-btn-weather')) {
+      $('m-btn-weather').classList.toggle('active', weather.rain > 0.02 || weather.preset === 'golden' || weather.preset === 'storm');
     }
   }
 
@@ -354,7 +397,7 @@ async function main() {
   }
 
   function writeEnvUniforms() {
-    const wf = new Float32Array(16);
+    const wf = new Float32Array(32);
     if (water.rect) {
       wf[0] = water.rect[0]; wf[1] = water.rect[1]; wf[2] = water.rect[2]; wf[3] = water.rect[3];
       wf[4] = water.rect[4]; wf[5] = 1.0;
@@ -368,6 +411,16 @@ async function main() {
     wf[12] = fog.falloff;
     wf[13] = fog.baseY;
     wf[14] = fog.domain;
+    // Physical Weather & Volumetric Clouds
+    wf[15] = weather.cloudCoverage;
+    wf[16] = weather.cloudDensity;
+    wf[17] = weather.cloudTime;
+    wf[18] = weather.rain;
+    wf[19] = weather.wetness;
+    wf[20] = weather.lightningFlash;
+    wf[21] = weather.windX;
+    wf[22] = weather.windZ;
+    wf[23] = weather.cloudDarkness;
     device.queue.writeBuffer(waterUniBuf, 0, wf);
   }
 
@@ -784,7 +837,9 @@ async function main() {
     state.inMotionMode = false;
     applyFogPreset(lvl);
     syncWaterForLevel(lvl);
-    invalidateGiCache();
+    if (lvl === 1) applyWeatherPreset('clear', true);
+    else if (WEATHER_PRESETS[weather.preset]) applyWeatherPreset(weather.preset, true);
+    else invalidateGiCache();
     console.log(`[TURBO] Switched to L${lvl} (${meta.name}): ${triCount} tris -> ${bvhCount} nodes in ${(performance.now() - tStart).toFixed(1)}ms`);
     showToast(meta.toast);
   }
@@ -881,20 +936,80 @@ async function main() {
     $('btn-auto-fps').textContent = `Auto 60 FPS: ${state.autoFps ? 'ON' : 'OFF'}`;
     resetAccum();
   });
+  function applyWeatherPreset(name, silent = false) {
+    const p = WEATHER_PRESETS[name] || WEATHER_PRESETS.cloudy;
+    weather.preset = name;
+    weather.cloudCoverage = p.cov;
+    weather.cloudDensity = p.dens;
+    weather.cloudDarkness = p.dark;
+    weather.rain = p.rain;
+    weather.wetness = p.wet;
+    weather.windX = p.wx;
+    weather.windZ = p.wz;
+    weather.lightning = p.lightning;
+    weather.lightningFlash = 0.0;
+    if (p.lightning) weather.nextLightningAt = performance.now() + 2600;
+    const meta = LEVEL_META[state.level];
+    state.sunEl = p.sunEl !== null ? p.sunEl : meta.sunEl;
+    if ($('rng-el')) { $('rng-el').value = String(state.sunEl); $('val-el').textContent = `${state.sunEl}°`; }
+    applyFogPreset(state.level);
+    if (p.fogMin > fog.density && state.level !== 1) fog.density = p.fogMin;
+    if (p.fogCol) fog.color = p.fogCol;
+    if ($('rng-fog')) { $('rng-fog').value = String(fog.density); $('val-fog').textContent = fog.density.toFixed(3); }
+    state.rain = weather.rain > 0.05;
+    if ($('btn-rain')) {
+      $('btn-rain').classList.toggle('active', state.rain);
+      $('btn-rain').textContent = `Rain on Water [R]: ${state.rain ? 'ON' : 'OFF'}`;
+    }
+    syncWasmParams();
+    writeEnvUniforms();
+    syncWeatherUI();
+    invalidateGiCache();
+    if (!silent) showToast(`Weather: ${p.label}`);
+  }
+
+  function cycleWeather() {
+    const idx = WEATHER_ORDER.indexOf(weather.preset);
+    applyWeatherPreset(WEATHER_ORDER[(idx + 1) % WEATHER_ORDER.length]);
+  }
+
   function toggleRain() {
-    state.rain = !state.rain;
-    $('btn-rain').classList.toggle('active', state.rain);
-    $('btn-rain').textContent = `Rain on Water [R]: ${state.rain ? 'ON' : 'OFF'}`;
-    $('m-btn-rain').classList.toggle('active', state.rain);
-    if (!water.rect && state.rain) showToast('No water in this world — try Pools, Prism, Bath or Cathedral');
+    if (weather.rain > 0.05 || state.rain) {
+      applyWeatherPreset('cloudy');
+    } else {
+      applyWeatherPreset('rain');
+    }
   }
   $('btn-rain').addEventListener('click', toggleRain);
-  $('m-btn-rain').addEventListener('click', toggleRain);
+  if ($('m-btn-weather')) $('m-btn-weather').addEventListener('click', cycleWeather);
+  document.querySelectorAll('[data-weather]').forEach((btn) => {
+    btn.addEventListener('click', () => applyWeatherPreset(btn.dataset.weather));
+  });
+  $('rng-clouds').addEventListener('input', (e) => {
+    weather.cloudCoverage = parseFloat(e.target.value);
+    weather.preset = 'custom';
+    $('val-clouds').textContent = `${Math.round(weather.cloudCoverage * 100)}%`;
+    syncWeatherUI(); writeEnvUniforms(); invalidateGiCache();
+  });
+  $('rng-rain').addEventListener('input', (e) => {
+    weather.rain = parseFloat(e.target.value);
+    weather.preset = 'custom';
+    state.rain = weather.rain > 0.05;
+    $('val-rain').textContent = `${Math.round(weather.rain * 100)}%`;
+    syncWeatherUI(); writeEnvUniforms(); resetAccum();
+  });
+  $('rng-wet').addEventListener('input', (e) => {
+    weather.wetness = parseFloat(e.target.value);
+    weather.preset = 'custom';
+    $('val-wet').textContent = `${Math.round(weather.wetness * 100)}%`;
+    syncWeatherUI(); writeEnvUniforms(); invalidateGiCache();
+  });
   // Blender Principled Volume world fog controls
   $('rng-fog').addEventListener('input', (e) => { fog.density = parseFloat(e.target.value); $('val-fog').textContent = fog.density.toFixed(3); writeEnvUniforms(); invalidateGiCache(); });
   $('rng-fogg').addEventListener('input', (e) => { fog.g = parseFloat(e.target.value); $('val-fogg').textContent = fog.g.toFixed(2); writeEnvUniforms(); resetAccum(); });
   $('rng-fogh').addEventListener('input', (e) => { fog.falloff = parseFloat(e.target.value); $('val-fogh').textContent = fog.falloff.toFixed(2); writeEnvUniforms(); invalidateGiCache(); });
-  applyFogPreset(state.level);
+  const defaultWeather = WEATHER_PRESETS[initWeatherParam] ? initWeatherParam : (initLevel === 1 ? 'clear' : 'cloudy');
+  applyWeatherPreset(defaultWeather, true);
   $('btn-svgf').addEventListener('click', () => {
     state.realTimeSvgf = !state.realTimeSvgf;
     $('btn-svgf').classList.toggle('active', state.realTimeSvgf);
@@ -1040,6 +1155,7 @@ async function main() {
     else if (e.code === 'KeyN') { $('btn-denoise').click(); }
     else if (e.code === 'KeyF') { $('btn-fly').click(); }
     else if (e.code === 'KeyR') { toggleRain(); }
+    else if (e.code === 'KeyG') { cycleWeather(); }
     else if (e.code === 'KeyC') { state.crouch = !state.crouch; syncWasmParams(); resetAccum(); }
     else if (e.code === 'KeyT') {
       state.viewTransform = (state.viewTransform + 1) % VIEW_NAMES.length;
@@ -1276,10 +1392,11 @@ async function main() {
         }
       }
       water.prevX = px; water.prevZ = pz; water.hasPrev = true;
-      if (state.rain) {
+      if (state.rain || weather.rain > 0.05) {
         const [x0, z0, x1, z1] = water.rect;
-        for (let k = 0; k < 3; k++) {
-          addWaterImpulse(x0 + Math.random() * (x1 - x0), z0 + Math.random() * (z1 - z0), 0.04 + Math.random() * 0.05, 0.0018 + Math.random() * 0.0024);
+        const dropCount = Math.max(1, Math.round(1 + weather.rain * 4));
+        for (let k = 0; k < dropCount; k++) {
+          addWaterImpulse(x0 + Math.random() * (x1 - x0), z0 + Math.random() * (z1 - z0), 0.04 + Math.random() * 0.05, (0.0014 + Math.random() * 0.0022) * (0.5 + 0.6 * weather.rain));
         }
       }
       const alive = state.rain || (nowW - water.lastImpulseAt) < 4500;
@@ -1419,16 +1536,30 @@ async function main() {
     const moveRes = extraWorld.active
       ? extraWorld.stepPlayer(dt, fwd, right, up, sprint, jump)
       : wasm.step_player(dt, fwd, right, up, sprint, jump);
-    // Living water: keep tracing progressively (1 SPP/frame so the surface animates smoothly) while
-    // static pixels keep converging via per-pixel selective accumulation — no full-frame motion mode.
+    // Living water + dynamic rain/thunderstorm clock & sheet-lightning flashes
+    const weatherLive = weather.rain > 0.02 || weather.lightning;
+    if (weatherLive || state.inMotionMode) {
+      weather.cloudTime += dt;
+      if (weather.lightning) {
+        if (now >= weather.nextLightningAt) {
+          weather.lightningFlash = 0.85 + Math.random() * 0.15;
+          weather.nextLightningAt = now + 3800 + Math.random() * 5200;
+        } else if (weather.lightningFlash > 0.004) {
+          weather.lightningFlash *= Math.exp(-dt * 9.5);
+          if (weather.lightningFlash < 0.005) weather.lightningFlash = 0.0;
+        }
+      } else {
+        weather.lightningFlash = 0.0;
+      }
+      writeEnvUniforms();
+    }
     const wasWaterAlive = !!state.waterAlive;
-    state.waterAlive = !!(water.rect && (state.rain || (now - water.lastImpulseAt) < 4500));
+    state.waterAlive = !!(weatherLive || (water.rect && (state.rain || (now - water.lastImpulseAt) < 4500)));
     if (state.waterAlive && state.sampleCount >= state.maxSpp - 1) {
       state.sampleCount = Math.max(1, state.maxSpp - 8);
       state.needsDisplayRefresh = true;
     }
-    // Water just settled: rewind the global counter so the (per-pixel counted) water pixels reconverge fully;
-    // already-converged static pixels are skipped by per-pixel adaptive sampling, so this costs almost nothing.
+    // Dynamic water/rain just settled: rewind global counter so dynamic pixels reconverge cleanly.
     if (wasWaterAlive && !state.waterAlive && !state.inMotionMode) {
       state.sampleCount = Math.min(state.sampleCount, 8);
       state.needsDisplayRefresh = true;
@@ -1455,7 +1586,8 @@ async function main() {
 
     if (now - lastHudUpdate > 180) {
       lastHudUpdate = now;
-      const tag = state.waterAlive && !state.inMotionMode ? ' (WATER LIVE)' : (state.sampleCount >= state.maxSpp ? ' (IDLE)' : (state.inMotionMode ? ` (${Math.round(state.motionScale * 100)}%${state.vrsQuarter ? ' VRS' : ''})` : ''));
+      const liveLabel = weather.lightning ? ' (STORM LIVE)' : (weather.rain > 0.02 ? ' (RAIN LIVE)' : ' (WATER LIVE)');
+      const tag = state.waterAlive && !state.inMotionMode ? liveLabel : (state.sampleCount >= state.maxSpp ? ' (IDLE)' : (state.inMotionMode ? ` (${Math.round(state.motionScale * 100)}%${state.vrsQuarter ? ' VRS' : ''})` : ''));
       const dispBounces = state.maxBounces;
       $('hud-stats').textContent = `SPP: ${state.sampleCount}/${state.maxSpp}${tag} | FPS: ${Math.round(state.fpsSmooth)} | ${state.activeWidth}x${state.activeHeight} | BOUNCES: ${dispBounces} | 2P-DN: ${state.denoise ? 'ON' : 'OFF'}`;
       const lookStr = state.viewTransform === 0 ? ` — ${LOOK_NAMES[state.agxLook]}` : '';
