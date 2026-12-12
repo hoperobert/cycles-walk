@@ -917,14 +917,16 @@ async function main() {
   let lastRenderTime = performance.now();
   let lastGpuSubmitTime = performance.now();
   let lastScaleStepAt = 0;
+  let releaseCooldownMs = 45;
 
   function renderFrame(traceRays) {
     if (gpuBusy) return;
     gpuBusy = true;
 
     const nowMs = performance.now();
-    // Short 70ms motion cooldown -> switches seamlessly to full progressive Cycles immediately on stop
-    const isMoving = (nowMs - state.lastMoveAt) < 70;
+    // Adaptive release cooldown: 2x the last GPU frame time (min 35ms, max 90ms)
+    // -> instant settle on fast GPUs, but never toggles moving/still mid-drag on slow phones!
+    const isMoving = (nowMs - state.lastMoveAt) < releaseCooldownMs;
     const wantMotionMode = (state.autoFps || state.realTimeSvgf) && isMoving && targetSpp === 0;
     const useSvgf = state.realTimeSvgf && targetSpp === 0;
 
@@ -990,7 +992,9 @@ async function main() {
       }
 
       state.frameIndex = (state.frameIndex + 1) >>> 0;
-      state.sampleCount += spp;
+      // During SVGF checkerboard motion, always keep sampleCount = 1 so active pixels NEVER mix with 0-sentinel checkerboard slots!
+      if (state.inMotionMode) state.sampleCount = 1;
+      else state.sampleCount += spp;
 
       // Capture exact camera basis from Uniforms (works identically for WASM Worlds 0-4 & Showcase Worlds 5-9!)
       let uF32View;
@@ -1151,6 +1155,8 @@ async function main() {
 
     const wasMotion = state.inMotionMode;
     const release = () => {
+      const frameMs = performance.now() - lastGpuSubmitTime;
+      if (wasMotion) releaseCooldownMs = Math.max(35, Math.min(90, releaseCooldownMs * 0.8 + frameMs * 2.0 * 0.2));
       // Quantized Hysteresis Auto-60fps Governor: stays razor-sharp (70% / 85% / 100%) when SVGF Checkerboard is ON!
       if (wasMotion && state.autoFps && (performance.now() - lastScaleStepAt) > 350) {
         const gpuMs = performance.now() - lastGpuSubmitTime;
@@ -1203,7 +1209,7 @@ async function main() {
       applyPendingLevel();
     }
 
-    const needTrace = state.sampleCount < state.maxSpp || (state.inMotionMode && (now - state.lastMoveAt) >= 70);
+    const needTrace = state.sampleCount < state.maxSpp || (state.inMotionMode && (now - state.lastMoveAt) >= releaseCooldownMs);
     if (!gpuBusy && (needTrace || state.needsDisplayRefresh)) {
       renderFrame(needTrace);
     }
@@ -1215,7 +1221,7 @@ async function main() {
     if (now - lastHudUpdate > 180) {
       lastHudUpdate = now;
       const tag = state.sampleCount >= state.maxSpp ? ' (IDLE)' : (state.inMotionMode ? ` (${Math.round(state.motionScale * 100)}%)` : '');
-      const dispBounces = state.inMotionMode ? Math.min(state.maxBounces, 4) : state.maxBounces;
+      const dispBounces = state.maxBounces;
       $('hud-stats').textContent = `SPP: ${state.sampleCount}/${state.maxSpp}${tag} | FPS: ${Math.round(state.fpsSmooth)} | ${state.activeWidth}x${state.activeHeight} | BOUNCES: ${dispBounces} | 2P-DN: ${state.denoise ? 'ON' : 'OFF'}`;
       const lookStr = state.viewTransform === 0 ? ` — ${LOOK_NAMES[state.agxLook]}` : '';
       $('hud-cm').textContent = `VIEW: ${VIEW_NAMES[state.viewTransform]}${lookStr} | EXP: ${state.exposure >= 0 ? '+' : ''}${state.exposure.toFixed(2)} EV`;

@@ -1336,22 +1336,37 @@ fn eval_volumetric_inscatter(
     let t_seg = min(t_hit, 28.0);
     var vol = vec3<f32>(0.0);
     let do_sun = (u.light_mask & 1u) != 0u && u.sun_strength > 0.05;
+    let do_pt = u.num_lights > 0u && vol_density >= 0.004;
+
+    // Stochastic Volumetric Light Selection (unbiased 1-ray budget during real-time motion):
+    // pick sun OR point halo with p=0.5 and weight x2 -> identical expected brightness to still frames!
+    var w_sun = 1.0;
+    var w_pt = 1.0;
+    var take_sun = do_sun;
+    var take_pt = do_pt;
+    if (fast_motion && do_sun && do_pt) {
+        let pick_sun = rand_f32(seed) < 0.5;
+        take_sun = pick_sun;
+        take_pt = !pick_sun;
+        w_sun = 2.0;
+        w_pt = 2.0;
+    }
 
     // 1. Solar Volumetric God-Rays (1 stratified shadow ray, Henyey-Greenstein Mie forward scattering!)
-    if (do_sun && (!fast_motion || u.sun_strength >= 1.5)) {
+    if (take_sun) {
         let t_v = qmc_vol.x * t_seg;
         let p_v = ro + rd * t_v;
         if (!trace_occluded(p_v, u.sun_dir, 1e20)) {
             let phase = hg_phase(dot(rd, u.sun_dir), 0.62);
             let trans = exp(-vol_density * t_v);
             let sun_in = u.sun_color * (u.sun_strength * u.sky_strength * 0.52 * vol_density * phase * trans * t_seg);
-            vol += min(sun_in, vec3<f32>(1.4));
+            vol += min(sun_in, vec3<f32>(1.4)) * w_sun;
         }
     }
 
     // 2. Kulla & Fajardo (2012) Equiangular Volumetric Halo for Dominant Point Light / Fire Cauldron!
     //    During fast real-time motion, skip point-light volume when bright sun is already active (1 vol ray total!)
-    if (u.num_lights > 0u && vol_density >= 0.004 && (!fast_motion || u.sun_strength < 1.5)) {
+    if (take_pt) {
         var best_l = 0xFFFFFFFFu;
         var best_score = 0.0;
         for (var i = 0u; i < u.num_lights; i = i + 1u) {
@@ -1389,7 +1404,7 @@ fn eval_volumetric_inscatter(
                     let phase = hg_phase(dot(rd, wi), 0.48);
                     let trans = exp(-vol_density * t_eq);
                     let pt_in = L.color * (L.power / (4.0 * PI * max(dist2, 0.22))) * (vol_density * phase * trans / max(pdf_eq, 1e-4));
-                    vol += min(pt_in, vec3<f32>(1.2));
+                    vol += min(pt_in, vec3<f32>(1.2)) * w_pt;
                 }
             }
         }
@@ -1447,7 +1462,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // BlackSpace / SVGF Real-Time Checkerboard Path Tracing:
     // Inactive 50% pixels trace ONLY 1 fast primary ray for exact native-res G-Buffer (silhouettes + textures!)
     // and skip ALL shadow rays, GI bounces, and volumetrics -> ~1.9x higher real-time FPS at FULL native sharpness!
-    if (cb_motion && (((gid.x + gid.y + u.frame_index) & 1u) != 0u)) {
+    // Foveated Checkerboard: the central ~35% of the view (where the eye is) is always 100% fully shaded,
+    // while the periphery uses 50% checkerboard -> crisp focal detail at nearly full checkerboard speed!
+    let fov_d = (vec2<f32>(f32(gid.x), f32(gid.y)) + 0.5) / vec2<f32>(f32(u.width), f32(u.height)) - 0.5;
+    let fov_aspect = f32(u.width) / max(f32(u.height), 1.0);
+    let fov_r = length(vec2<f32>(fov_d.x * min(fov_aspect, 1.0), fov_d.y * min(1.0 / fov_aspect, 1.0)));
+    let in_fovea = fov_r < 0.17;
+    if (cb_motion && !in_fovea && (((gid.x + gid.y + u.frame_index) & 1u) != 0u)) {
         let ndc_x = ((f32(gid.x) + 0.5) / f32(u.width)) * 2.0 - 1.0;
         let ndc_y = 1.0 - ((f32(gid.y) + 0.5) / f32(u.height)) * 2.0;
         let ro = u.cam_pos;
@@ -1829,7 +1850,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     sample_radiance /= f32(spp);
     sample_l2 /= f32(spp);
 
-    if (u.sample_count <= spp) {
+    if (u.sample_count <= spp || cb_motion || accum_buf[px_idx].a < -0.5) {
         accum_buf[px_idx] = vec4<f32>(sample_radiance, sample_l2);
         // Pack Albedo (RGBA8) + Normal & Depth (f16x4) + Demodulation Flag (gbuf.w) into 1 single 16-byte write!
         gbuf[px_idx] = vec4<u32>(
