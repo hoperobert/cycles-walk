@@ -249,6 +249,9 @@ async function main() {
   const ptUniformBuf   = device.createBuffer({ size: wasm.uniforms_bytes(), usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   const dnUniformBuf   = device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   const dispUniformBuf = device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  // Unified World-Space 3D Hash Grid (65536 slots x 10 u32 = 2.62 MB): Radiance Cache + Online GPU vMF Path Guiding!
+  const cacheBuf       = device.createBuffer({ label: 'WorldSpaceGiCacheVmf', size: 65536 * 10 * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+  const giFlagF32      = new Float32Array(1);
 
   const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
   const isTouch = isIOS || window.matchMedia('(pointer: coarse)').matches;
@@ -272,6 +275,8 @@ async function main() {
     autoFps: true, // Auto-60fps motion governor (quantized 0.50 / 0.62 / 0.72 ladder)
     motionScale: isTouch ? 0.62 : 0.72,
     denoise: true,
+    giCache: true, // World-Space 3D Radiance Cache + Unbiased Online GPU vMF Path Guiding
+    cacheDirty: true,
     showMonoliths: initMonoliths,
     lightMask: 0b0111,
     sunEl: initMeta.sunEl,
@@ -315,6 +320,7 @@ async function main() {
         { binding: 5, resource: { buffer: sphereBuf } },
         { binding: 6, resource: { buffer: accumBuf } },
         { binding: 7, resource: { buffer: gBuf } },
+        { binding: 8, resource: { buffer: cacheBuf } },
       ],
     });
   }
@@ -482,6 +488,7 @@ async function main() {
   });
 
   function resetAccum() { state.sampleCount = 0; state.needsDisplayRefresh = true; }
+  function invalidateGiCache() { state.cacheDirty = true; resetAccum(); }
   function markCameraMotion() { state.sampleCount = 0; state.lastMoveAt = performance.now(); state.needsDisplayRefresh = true; }
   function touchDisplay() { state.needsDisplayRefresh = true; }
   if (state.viewTransform === 1) ensurePbrLut();
@@ -489,7 +496,7 @@ async function main() {
   function syncLevelUI() {
     const meta = LEVEL_META[state.level];
     $('hud-title').textContent = `CYCLES TURBO — ${meta.name}`;
-    $('hud-gpu').textContent = `TURBO RIS + F16 GBUF (${triCount} TRIS / ${bvhCount} NODES) · ${gpuLabel}`;
+    $('hud-gpu').textContent = `TURBO vMF-GUIDE + SOBOL + CAS (${triCount} TRIS / ${bvhCount} NODES) · ${gpuLabel}`;
     for (let i = 0; i < 4; i++) {
       const el = $(`bm-${i}`);
       if (el) el.textContent = meta.views[i];
@@ -526,7 +533,7 @@ async function main() {
     syncWasmParams();
     syncLevelUI();
     state.inMotionMode = false;
-    resetAccum();
+    invalidateGiCache();
     console.log(`[TURBO] Switched to L${lvl} (${meta.name}): ${triCount} tris -> ${bvhCount} nodes in ${(performance.now() - tStart).toFixed(1)}ms`);
     showToast(meta.toast);
   }
@@ -618,21 +625,27 @@ async function main() {
     $('btn-auto-fps').textContent = `Auto 60 FPS: ${state.autoFps ? 'ON' : 'OFF'}`;
     resetAccum();
   });
+  $('btn-gi-cache').addEventListener('click', () => {
+    state.giCache = !state.giCache;
+    $('btn-gi-cache').classList.toggle('active', state.giCache);
+    $('btn-gi-cache').textContent = `vMF GI Guide: ${state.giCache ? 'ON' : 'OFF'}`;
+    invalidateGiCache();
+  });
   $('btn-monoliths').addEventListener('click', () => {
     state.showMonoliths = !state.showMonoliths;
     $('btn-monoliths').classList.toggle('active', state.showMonoliths);
     $('btn-monoliths').textContent = `BSDF Study [V]: ${state.showMonoliths ? 'ON' : 'OFF'}`;
-    resetAccum();
+    invalidateGiCache();
   });
-  $('rng-el').addEventListener('input', (e) => { state.sunEl = parseFloat(e.target.value); $('val-el').textContent = `${state.sunEl}°`; syncWasmParams(); resetAccum(); });
-  $('rng-az').addEventListener('input', (e) => { state.sunAz = parseFloat(e.target.value); $('val-az').textContent = `${state.sunAz}°`; syncWasmParams(); resetAccum(); });
-  $('rng-sang').addEventListener('input', (e) => { state.sunAngle = parseFloat(e.target.value); $('val-sang').textContent = `${state.sunAngle.toFixed(1)}°`; syncWasmParams(); resetAccum(); });
+  $('rng-el').addEventListener('input', (e) => { state.sunEl = parseFloat(e.target.value); $('val-el').textContent = `${state.sunEl}°`; syncWasmParams(); invalidateGiCache(); });
+  $('rng-az').addEventListener('input', (e) => { state.sunAz = parseFloat(e.target.value); $('val-az').textContent = `${state.sunAz}°`; syncWasmParams(); invalidateGiCache(); });
+  $('rng-sang').addEventListener('input', (e) => { state.sunAngle = parseFloat(e.target.value); $('val-sang').textContent = `${state.sunAngle.toFixed(1)}°`; syncWasmParams(); invalidateGiCache(); });
   document.querySelectorAll('[data-lbit]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const bit = parseInt(btn.dataset.lbit, 10);
       state.lightMask ^= bit;
       btn.classList.toggle('active', (state.lightMask & bit) !== 0);
-      resetAccum();
+      invalidateGiCache();
     });
   });
   $('rng-focal').addEventListener('input', (e) => { state.focalMm = parseFloat(e.target.value); $('val-focal').textContent = `${state.focalMm} mm`; syncWasmParams(); resetAccum(); });
@@ -760,10 +773,10 @@ async function main() {
       document.querySelector(`[data-lbit="${1 << (parseInt(e.code[5], 10) - 1)}"]`).click();
     } else if (e.code === 'BracketLeft') { requestLevelSwitch(state.level - 1); }
     else if (e.code === 'BracketRight') { requestLevelSwitch(state.level + 1); }
-    else if (e.code === 'ArrowUp') { state.sunEl = Math.min(85, state.sunEl + 4); $('rng-el').value = state.sunEl; $('val-el').textContent = `${state.sunEl}°`; syncWasmParams(); resetAccum(); }
-    else if (e.code === 'ArrowDown') { state.sunEl = Math.max(8, state.sunEl - 4); $('rng-el').value = state.sunEl; $('val-el').textContent = `${state.sunEl}°`; syncWasmParams(); resetAccum(); }
-    else if (e.code === 'ArrowLeft') { state.sunAz = (state.sunAz + 350) % 360; $('rng-az').value = state.sunAz; $('val-az').textContent = `${state.sunAz}°`; syncWasmParams(); resetAccum(); }
-    else if (e.code === 'ArrowRight') { state.sunAz = (state.sunAz + 10) % 360; $('rng-az').value = state.sunAz; $('val-az').textContent = `${state.sunAz}°`; syncWasmParams(); resetAccum(); }
+    else if (e.code === 'ArrowUp') { state.sunEl = Math.min(85, state.sunEl + 4); $('rng-el').value = state.sunEl; $('val-el').textContent = `${state.sunEl}°`; syncWasmParams(); invalidateGiCache(); }
+    else if (e.code === 'ArrowDown') { state.sunEl = Math.max(8, state.sunEl - 4); $('rng-el').value = state.sunEl; $('val-el').textContent = `${state.sunEl}°`; syncWasmParams(); invalidateGiCache(); }
+    else if (e.code === 'ArrowLeft') { state.sunAz = (state.sunAz + 350) % 360; $('rng-az').value = state.sunAz; $('val-az').textContent = `${state.sunAz}°`; syncWasmParams(); invalidateGiCache(); }
+    else if (e.code === 'ArrowRight') { state.sunAz = (state.sunAz + 10) % 360; $('rng-az').value = state.sunAz; $('val-az').textContent = `${state.sunAz}°`; syncWasmParams(); invalidateGiCache(); }
     else if (e.code === 'Equal') { state.exposure = Math.min(2.5, state.exposure + 0.15); $('rng-exp').value = state.exposure; $('val-exp').textContent = `${state.exposure >= 0 ? '+' : ''}${state.exposure.toFixed(2)} EV`; touchDisplay(); }
     else if (e.code === 'Minus') { state.exposure = Math.max(-2.5, state.exposure - 0.15); $('rng-exp').value = state.exposure; $('val-exp').textContent = `${state.exposure >= 0 ? '+' : ''}${state.exposure.toFixed(2)} EV`; touchDisplay(); }
   });
@@ -814,8 +827,8 @@ async function main() {
 
     // Keep consistent multi-bounce GI (>= 4 bounces while moving!) so shadow color & brightness NEVER flick on stop!
     const activeBounces = state.inMotionMode ? Math.min(state.maxBounces, 4) : state.maxBounces;
-    // Progressive Multi-SPP Settle Ramp: 1 SPP moving -> 2 SPP handoff -> 2/4 SPP adaptive batching when still
-    // Cuts denoise + display + CPU/GPU sync overhead by 75% during settle -> 3x-4x faster convergence to IDLE!
+    // Progressive Multi-SPP Settle Ramp: 1 SPP moving -> 2 SPP handoff -> 2/4/8 SPP adaptive batching when still
+    // Late 8-SPP batching exploits Sobol + Adaptive Sampling early-skip for ultra-fast full-quality convergence!
     let spp = 0;
     if (traceRays) {
       if (targetSpp > 0) {
@@ -824,9 +837,11 @@ async function main() {
         spp = 1;
       } else if (justSettled) {
         spp = Math.min(2, Math.max(1, state.maxSpp - state.sampleCount));
-      } else if (state.sampleCount >= 24) {
+      } else if (state.sampleCount >= 40) {
+        spp = Math.min(8, Math.max(1, state.maxSpp - state.sampleCount));
+      } else if (state.sampleCount >= 16) {
         spp = Math.min(4, Math.max(1, state.maxSpp - state.sampleCount));
-      } else if (state.sampleCount >= 10) {
+      } else if (state.sampleCount >= 6) {
         spp = Math.min(2, Math.max(1, state.maxSpp - state.sampleCount));
       } else {
         spp = 1;
@@ -849,6 +864,9 @@ async function main() {
         activeBounces, spp, state.lightMask, state.showMonoliths ? 1 : 0,
       );
       device.queue.writeBuffer(ptUniformBuf, 0, mem(), uPtr, wasm.uniforms_bytes());
+      // Patch pad_u0 (byte offset 152) to toggle World-Space vMF Guiding + Radiance Cache without modifying WASM!
+      giFlagF32[0] = state.giCache ? 0.0 : 1.0;
+      device.queue.writeBuffer(ptUniformBuf, 152, giFlagF32);
     }
 
     // 2-pass separable bilateral denoiser (stride 2 on 1-SPP motion frames -> wide clean sweep, stride 1 when settling)
@@ -866,10 +884,15 @@ async function main() {
     dispF32[4] = state.exposure;
     dispF32[5] = state.gamma;
     dispF32[6] = state.bloom; // Keep 4-tap bloom consistent across moving & still (zero highlight pop!)
-    dispU32[7] = 0;
+    // Perceptual Luma FidelityFX CAS: crisp upscaling while moving (0.40), gentle micro-contrast when settled (0.18), OFF in False Color
+    dispF32[7] = state.viewTransform === 4 ? 0.0 : (state.inMotionMode ? 0.40 : 0.18);
     device.queue.writeBuffer(dispUniformBuf, 0, dispScratch);
 
     const enc = device.createCommandEncoder();
+    if (state.cacheDirty) {
+      enc.clearBuffer(cacheBuf, 0, cacheBuf.size);
+      state.cacheDirty = false;
+    }
     const wgX = Math.ceil(rw / 8);
     const wgY = Math.ceil(rh / 8);
 

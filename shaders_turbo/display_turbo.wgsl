@@ -1,7 +1,7 @@
 // ============================================================================
 // CYCLES WALK TURBO — 1:1 Blender 5.3.1 OCIO Display Shader (Packed f16 Input!)
 //   - Reads 8-byte packed f16 HDR buffer (50% less display memory bandwidth!)
-//   - Bilinear upsampling for crisp interactive motion resolution scaling
+//   - Bilinear upsampling + Perceptual Log-Luma FidelityFX CAS (zero ringing!)
 //   - 4-tap soft-clamped Fog Glow Bloom (zero cross-ghosting, 6x fewer reads!)
 //   - Exact Blender 5.3.1 AgX / Khronos PBR Neutral / AgX False Color LUTs
 // ============================================================================
@@ -14,7 +14,7 @@ struct DisplayUniforms {
     exposure: f32,
     gamma: f32,
     bloom_strength: f32,
-    hud_enabled: u32,
+    cas_strength: f32,
 }
 
 @group(0) @binding(0) var<uniform> du: DisplayUniforms;
@@ -147,11 +147,41 @@ fn fetch_hdr_bilinear(uv: vec2<f32>) -> vec3<f32> {
     );
 }
 
+fn luma_rec709(c: vec3<f32>) -> f32 {
+    return max(dot(max(c, vec3<f32>(0.0)), vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0);
+}
+
+// Perceptual Reinhard-Compressed Luma FidelityFX CAS (zero HDR ringing, exact AgX chroma!)
+fn apply_luma_cas(hdr_c: vec3<f32>, px: i32, py: i32, strength: f32) -> vec3<f32> {
+    if (strength <= 0.001) { return hdr_c; }
+    let lum_c = luma_rec709(hdr_c);
+    if (lum_c <= 1e-5) { return hdr_c; }
+    let lc = lum_c / (1.0 + lum_c);
+    let ln_r = luma_rec709(fetch_hdr(px, py - 1));
+    let ls_r = luma_rec709(fetch_hdr(px, py + 1));
+    let le_r = luma_rec709(fetch_hdr(px + 1, py));
+    let lw_r = luma_rec709(fetch_hdr(px - 1, py));
+    let ln = ln_r / (1.0 + ln_r);
+    let ls = ls_r / (1.0 + ls_r);
+    let le = le_r / (1.0 + le_r);
+    let lw = lw_r / (1.0 + lw_r);
+
+    let min_l = min(lc, min(min(ln, ls), min(le, lw)));
+    let max_l = max(lc, max(max(ln, ls), max(le, lw)));
+    let amp = sqrt(clamp(min(min_l, 1.0 - max_l) / max(max_l, 1e-4), 0.0, 1.0));
+    let w = amp * (-0.125 * clamp(strength, 0.0, 1.0));
+    let sharp_l = clamp((lc + w * (ln + ls + le + lw)) / (1.0 + 4.0 * w), min_l, max_l);
+    let sharp_hdr = sharp_l / max(1.0 - sharp_l, 1e-4);
+    let gain = clamp(sharp_hdr / lum_c, 0.75, 1.35);
+    return hdr_c * gain;
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let px = i32(in.uv.x * f32(du.width));
     let py = i32(in.uv.y * f32(du.height));
     var hdr = fetch_hdr_bilinear(in.uv);
+    hdr = apply_luma_cas(hdr, px, py, du.cas_strength);
 
     // Ultra-fast 4-tap soft-clamped Fog Glow Bloom (6x fewer reads than stock 24-tap, zero cross-ghosting!)
     if (du.bloom_strength > 0.001) {
