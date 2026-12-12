@@ -250,12 +250,12 @@
   <div id="mobile-bar">
     <div class="m-row">
       <button class="m-btn" id="m-btn-world">World ↻</button>
-      <button class="m-btn" data-lvl="5">Prism</button>
-      <button class="m-btn" data-lvl="6">Bath</button>
+      <button class="m-btn" data-lvl="8">Orrery</button>
+      <button class="m-btn" data-lvl="9">Cathedral</button>
     </div>
     <div class="m-row">
+      <button class="m-btn" data-lvl="6">Bath</button>
       <button class="m-btn" data-lvl="7">Museum</button>
-      <button class="m-btn" data-lvl="4">Gothic</button>
       <button class="m-btn" id="m-btn-view">View ↻</button>
     </div>
     <div class="m-row">
@@ -279,8 +279,14 @@
       <div class="ctrl" style="margin-bottom:5px">
         <button class="toggle-btn" data-lvl="6">7 · Obsidian Bathhouse (Wet Basalt &amp; Bronze)</button>
       </div>
-      <div class="ctrl" style="margin-bottom:0">
+      <div class="ctrl" style="margin-bottom:5px">
         <button class="toggle-btn" data-lvl="7">8 · Grand Sunlit Museum (Full Optics Gallery)</button>
+      </div>
+      <div class="ctrl" style="margin-bottom:5px">
+        <button class="toggle-btn" data-lvl="8">9 · Celestial Orrery Hall (Domed Armillary)</button>
+      </div>
+      <div class="ctrl" style="margin-bottom:0">
+        <button class="toggle-btn" data-lvl="9">10 · Sunken Cathedral (Flooded God-Rays)</button>
       </div>
     </div>
 
@@ -338,11 +344,15 @@
         <input type="range" id="rng-fglossy" min="0" max="1.0" step="0.05" value="0.45" />
       </div>
       <div class="btn-grid">
-        <button class="toggle-btn active" id="btn-denoise">2-Pass Denoise: ON</button>
+        <button class="toggle-btn active" id="btn-svgf">SVGF Real-Time: ON</button>
         <button class="toggle-btn active" id="btn-auto-fps">Auto 60 FPS: ON</button>
       </div>
-      <div class="btn-grid" style="margin-top:6px;margin-bottom:0">
+      <div class="btn-grid" style="margin-top:6px">
         <button class="toggle-btn active" id="btn-gi-cache">vMF GI Guide: ON</button>
+        <button class="toggle-btn active" id="btn-volumetrics">Volumetric Rays: ON</button>
+      </div>
+      <div class="btn-grid" style="margin-top:6px;margin-bottom:0">
+        <button class="toggle-btn active" id="btn-denoise">2-Pass Denoise: ON</button>
         <button class="toggle-btn" id="btn-monoliths">BSDF Study [V]: OFF</button>
       </div>
     </div>

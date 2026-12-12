@@ -13,7 +13,7 @@ export const TURBO_EXTRA_LEVELS = [
     toast: 'World 6 · Prism Conservatory (Crystal Dispersion, Thin-Film Skylights & Mirror Pool)',
     views: ['F1 · Grand Nave', 'F2 · Crystal Prism', 'F3 · Pool Bridge', 'F4 · Sunlit Colonnade'],
     focals: [22, 26, 24, 24],
-    sunEl: 34, sunAz: 222, sunStrength: 8.5, skyStrength: 1.40,
+    sunEl: 34, sunAz: 222, sunStrength: 8.5, skyStrength: 1.40, volDensity: 0.008,
   },
   {
     id: 6,
@@ -21,7 +21,7 @@ export const TURBO_EXTRA_LEVELS = [
     toast: 'World 7 · Obsidian Bathhouse (Wet Basalt, Thermal Pools, Hammered Bronze & Light Slits)',
     views: ['F1 · Thermal Rotunda', 'F2 · Cloister Arcade', 'F3 · Bronze Brazier', 'F4 · Light-Slit Apse'],
     focals: [22, 22, 26, 22],
-    sunEl: 13, sunAz: 205, sunStrength: 0.55, skyStrength: 0.34,
+    sunEl: 13, sunAz: 205, sunStrength: 0.55, skyStrength: 0.34, volDensity: 0.015,
   },
   {
     id: 7,
@@ -29,7 +29,23 @@ export const TURBO_EXTRA_LEVELS = [
     toast: 'World 8 · Grand Sunlit Museum (Dispersion Obelisk, Dichroic Fins, Gold Rings & Mezzanine)',
     views: ['F1 · Main Gallery', 'F2 · Optics Exhibits', 'F3 · Kinetic Rings', 'F4 · Mezzanine View'],
     focals: [22, 24, 26, 22],
-    sunEl: 38, sunAz: 232, sunStrength: 8.2, skyStrength: 1.35,
+    sunEl: 38, sunAz: 232, sunStrength: 8.2, skyStrength: 1.35, volDensity: 0.005,
+  },
+  {
+    id: 8,
+    name: 'CELESTIAL ORRERY HALL',
+    toast: 'World 9 · Celestial Orrery Hall (Domed Observatory, Volumetric Oculus & Smooth Brass Armillary)',
+    views: ['F1 · Grand Rotunda', 'F2 · Armillary Rings', 'F3 · Upper Observatory', 'F4 · Crystal Sun Core'],
+    focals: [20, 24, 22, 28],
+    sunEl: 46, sunAz: 218, sunStrength: 9.2, skyStrength: 1.30, volDensity: 0.011,
+  },
+  {
+    id: 9,
+    name: 'SUNKEN CATHEDRAL',
+    toast: 'World 10 · Sunken Cathedral of Light (Flooded Nave, Volumetric God-Rays & Dichroic Lancets)',
+    views: ['F1 · Flooded Nave', 'F2 · Altar Monstrance', 'F3 · Side Cloister', 'F4 · Rose Sanctuary'],
+    focals: [20, 24, 22, 22],
+    sunEl: 28, sunAz: 252, sunStrength: 9.5, skyStrength: 1.25, volDensity: 0.014,
   },
 ];
 
@@ -141,20 +157,52 @@ function makeSpotLight(pos, dir, radius, spotDeg, blend, color, power, groupMask
 // ============================================================================
 // Rich Architectural Mesh Builder
 // ============================================================================
+function packOctNormal(nx, ny, nz) {
+  const l1 = Math.abs(nx) + Math.abs(ny) + Math.abs(nz) || 1.0;
+  let ox = nx / l1;
+  let oy = ny / l1;
+  if (nz < 0.0) {
+    const tx = (1.0 - Math.abs(oy)) * (ox >= 0.0 ? 1.0 : -1.0);
+    const ty = (1.0 - Math.abs(ox)) * (oy >= 0.0 ? 1.0 : -1.0);
+    ox = tx;
+    oy = ty;
+  }
+  const ix = Math.max(-32767, Math.min(32767, Math.round(ox * 32767))) & 0xFFFF;
+  const iy = Math.max(-32767, Math.min(32767, Math.round(oy * 32767))) & 0xFFFF;
+  return (ix | (iy << 16)) >>> 0;
+}
+
 class MeshBuilder {
   constructor() {
     this.tris = []; // Each: [v0x,v0y,v0z, v1x,v1y,v1z, v2x,v2y,v2z, matId]
+    this.normals = []; // Parallel: [n0_oct, n1_oct, n2_oct, has_smooth]
     this.colliders = []; // Each: { min:[x,y,z], max:[x,y,z] }
-    this.floorZones = []; // Optional walkable elevated slabs/ramps
+    this.floorZones = [];
   }
 
   addTri(a, b, c, matId) {
     this.tris.push(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2], matId);
+    this.normals.push(0, 0, 0, 0);
+  }
+
+  addSmoothTri(a, b, c, na, nb, nc, matId) {
+    this.tris.push(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2], matId);
+    this.normals.push(
+      packOctNormal(na[0], na[1], na[2]),
+      packOctNormal(nb[0], nb[1], nb[2]),
+      packOctNormal(nc[0], nc[1], nc[2]),
+      1,
+    );
   }
 
   addQuad(p0, p1, p2, p3, matId) {
     this.addTri(p0, p1, p2, matId);
     this.addTri(p0, p2, p3, matId);
+  }
+
+  addSmoothQuad(p0, p1, p2, p3, n0, n1, n2, n3, matId) {
+    this.addSmoothTri(p0, p1, p2, n0, n1, n2, matId);
+    this.addSmoothTri(p0, p2, p3, n0, n2, n3, matId);
   }
 
   addBox(min, max, matId, collide = false) {
@@ -179,6 +227,8 @@ class MeshBuilder {
 
   addCylinder(cx, y0, y1, cz, rBot, rTop, segs, matId, collide = false, rotOffset = 0) {
     const step = (Math.PI * 2) / segs;
+    const dy = y1 - y0;
+    const dr = rBot - rTop;
     for (let i = 0; i < segs; i++) {
       const a0 = rotOffset + i * step;
       const a1 = rotOffset + (i + 1) * step;
@@ -188,7 +238,9 @@ class MeshBuilder {
       const b1 = [cx + c1 * rBot, y0, cz + s1 * rBot];
       const t1 = [cx + c1 * rTop, y1, cz + s1 * rTop];
       const t0 = [cx + c0 * rTop, y1, cz + s0 * rTop];
-      this.addQuad(b0, b1, t1, t0, matId);
+      const n0 = norm3(c0 * dy, dr, s0 * dy);
+      const n1 = norm3(c1 * dy, dr, s1 * dy);
+      this.addSmoothQuad(b0, b1, t1, t0, n0, n1, n1, n0, matId);
       if (rTop > 1e-4) this.addTri([cx, y1, cz], t0, t1, matId);
       if (rBot > 1e-4) this.addTri([cx, y0, cz], b1, b0, matId);
     }
@@ -233,18 +285,22 @@ class MeshBuilder {
   addTorus(cx, cy, cz, R, r, segU, segV, matId, tiltX = 0, tiltY = 0) {
     const cX = Math.cos(tiltX), sX = Math.sin(tiltX);
     const cY = Math.cos(tiltY), sY = Math.sin(tiltY);
+    const rot = (x, y, z) => {
+      const y1 = y * cX - z * sX;
+      const z1 = y * sX + z * cX;
+      return [x * cY + z1 * sY, y1, -x * sY + z1 * cY];
+    };
     const pt = (u, v) => {
       const cu = Math.cos(u), su = Math.sin(u);
       const cv = Math.cos(v), sv = Math.sin(v);
-      let x = (R + r * cv) * cu;
-      let y = r * sv;
-      let z = (R + r * cv) * su;
-      // Rotate around X then Y
-      const y1 = y * cX - z * sX;
-      const z1 = y * sX + z * cX;
-      const x2 = x * cY + z1 * sY;
-      const z2 = -x * sY + z1 * cY;
-      return [cx + x2, cy + y1, cz + z2];
+      const p = rot((R + r * cv) * cu, r * sv, (R + r * cv) * su);
+      return [cx + p[0], cy + p[1], cz + p[2]];
+    };
+    const nrm = (u, v) => {
+      const cu = Math.cos(u), su = Math.sin(u);
+      const cv = Math.cos(v), sv = Math.sin(v);
+      const n = rot(cv * cu, sv, cv * su);
+      return norm3(n[0], n[1], n[2]);
     };
     for (let i = 0; i < segU; i++) {
       const u0 = (i / segU) * Math.PI * 2;
@@ -252,7 +308,11 @@ class MeshBuilder {
       for (let j = 0; j < segV; j++) {
         const v0 = (j / segV) * Math.PI * 2;
         const v1 = ((j + 1) / segV) * Math.PI * 2;
-        this.addQuad(pt(u0, v0), pt(u1, v0), pt(u1, v1), pt(u0, v1), matId);
+        this.addSmoothQuad(
+          pt(u0, v0), pt(u1, v0), pt(u1, v1), pt(u0, v1),
+          nrm(u0, v0), nrm(u1, v0), nrm(u1, v1), nrm(u0, v1),
+          matId,
+        );
       }
     }
   }
@@ -304,25 +364,52 @@ class MeshBuilder {
     }
   }
 
-  // Curved barrel-vault rib or glass roof shell running along Z
+  // Curved barrel-vault rib or glass roof shell running along Z (smooth inner/outer curves!)
   addVaultRibZ(cx, ySpring, rx, ry, z0, z1, thickness, segs, matId) {
     const step = Math.PI / segs;
     for (let i = 0; i < segs; i++) {
       const a0 = Math.PI - i * step;
       const a1 = Math.PI - (i + 1) * step;
-      const ix0 = cx + Math.cos(a0) * rx;
-      const iy0 = ySpring + Math.sin(a0) * ry;
-      const ix1 = cx + Math.cos(a1) * rx;
-      const iy1 = ySpring + Math.sin(a1) * ry;
-      const ox0 = cx + Math.cos(a0) * (rx + thickness);
-      const oy0 = ySpring + Math.sin(a0) * (ry + thickness);
-      const ox1 = cx + Math.cos(a1) * (rx + thickness);
-      const oy1 = ySpring + Math.sin(a1) * (ry + thickness);
-      // Inner soffit, outer extrados, front/back faces
-      this.addQuad([ix0, iy0, z0], [ix1, iy1, z0], [ix1, iy1, z1], [ix0, iy0, z1], matId);
-      this.addQuad([ox0, oy0, z1], [ox1, oy1, z1], [ox1, oy1, z0], [ox0, oy0, z0], matId);
+      const ca0 = Math.cos(a0), sa0 = Math.sin(a0);
+      const ca1 = Math.cos(a1), sa1 = Math.sin(a1);
+      const ix0 = cx + ca0 * rx, iy0 = ySpring + sa0 * ry;
+      const ix1 = cx + ca1 * rx, iy1 = ySpring + sa1 * ry;
+      const ox0 = cx + ca0 * (rx + thickness), oy0 = ySpring + sa0 * (ry + thickness);
+      const ox1 = cx + ca1 * (rx + thickness), oy1 = ySpring + sa1 * (ry + thickness);
+      const ni0 = norm3(-ca0 / rx, -sa0 / ry, 0);
+      const ni1 = norm3(-ca1 / rx, -sa1 / ry, 0);
+      const no0 = norm3(ca0 / rx, sa0 / ry, 0);
+      const no1 = norm3(ca1 / rx, sa1 / ry, 0);
+      this.addSmoothQuad([ix0, iy0, z0], [ix1, iy1, z0], [ix1, iy1, z1], [ix0, iy0, z1], ni0, ni1, ni1, ni0, matId);
+      this.addSmoothQuad([ox0, oy0, z1], [ox1, oy1, z1], [ox1, oy1, z0], [ox0, oy0, z0], no0, no1, no1, no0, matId);
       this.addQuad([ix0, iy0, z1], [ix1, iy1, z1], [ox1, oy1, z1], [ox0, oy0, z1], matId);
       this.addQuad([ix1, iy1, z0], [ix0, iy0, z0], [ox0, oy0, z0], [ox1, oy1, z0], matId);
+    }
+  }
+
+  // Smooth Classical Rotunda Dome Shell with Open Circular Oculus!
+  addDomeShell(cx, ySpring, cz, radius, height, oculusRatio, segAz, segEl, matId) {
+    const maxEl = Math.acos(Math.max(0.05, Math.min(0.95, oculusRatio)));
+    for (let j = 0; j < segEl; j++) {
+      const e0 = (j / segEl) * maxEl;
+      const e1 = ((j + 1) / segEl) * maxEl;
+      const ce0 = Math.cos(e0), se0 = Math.sin(e0);
+      const ce1 = Math.cos(e1), se1 = Math.sin(e1);
+      for (let i = 0; i < segAz; i++) {
+        const a0 = (i / segAz) * Math.PI * 2;
+        const a1 = ((i + 1) / segAz) * Math.PI * 2;
+        const ca0 = Math.cos(a0), sa0 = Math.sin(a0);
+        const ca1 = Math.cos(a1), sa1 = Math.sin(a1);
+        const p00 = [cx + radius * ce0 * ca0, ySpring + height * se0, cz + radius * ce0 * sa0];
+        const p10 = [cx + radius * ce0 * ca1, ySpring + height * se0, cz + radius * ce0 * sa1];
+        const p11 = [cx + radius * ce1 * ca1, ySpring + height * se1, cz + radius * ce1 * sa1];
+        const p01 = [cx + radius * ce1 * ca0, ySpring + height * se1, cz + radius * ce1 * sa0];
+        const n00 = norm3(-ce0 * ca0, -se0, -ce0 * sa0);
+        const n10 = norm3(-ce0 * ca1, -se0, -ce0 * sa1);
+        const n11 = norm3(-ce1 * ca1, -se1, -ce1 * sa1);
+        const n01 = norm3(-ce1 * ca0, -se1, -ce1 * sa0);
+        this.addSmoothQuad(p00, p10, p11, p01, n00, n10, n11, n01, matId);
+      }
     }
   }
 
@@ -507,16 +594,18 @@ function buildTurboBvh(mb, materials) {
   updateNodeBounds(0, 0, triCount);
   subdivide(0, 0);
 
-  // Pack 48-byte TurboTri in BVH leaf order
-  const triBuf = new ArrayBuffer(Math.max(triCount * 48, 128));
+  // Pack 64-byte Cache-Line-Aligned TurboTri (with Octahedral Smooth Normals!) in BVH leaf order
+  const triBuf = new ArrayBuffer(Math.max(triCount * 64, 128));
   const trF32 = new Float32Array(triBuf);
   const trU32 = new Uint32Array(triBuf);
+  const nData = mb.normals;
   const opaqueFlags = materials.map((m) => (m.transmission_weight < 0.88 ? 1 : 0));
 
   for (let k = 0; k < triCount; k++) {
     const ti = idx[k];
     const s = ti * 10;
-    const d = k * 12;
+    const ns = ti * 4;
+    const d = k * 16;
     const ax = tData[s], ay = tData[s + 1], az = tData[s + 2];
     const matId = tData[s + 9] | 0;
     trF32[d + 0] = ax; trF32[d + 1] = ay; trF32[d + 2] = az;
@@ -524,7 +613,11 @@ function buildTurboBvh(mb, materials) {
     trF32[d + 4] = tData[s + 3] - ax; trF32[d + 5] = tData[s + 4] - ay; trF32[d + 6] = tData[s + 5] - az;
     trU32[d + 7] = opaqueFlags[matId] ?? 1;
     trF32[d + 8] = tData[s + 6] - ax; trF32[d + 9] = tData[s + 7] - ay; trF32[d + 10] = tData[s + 8] - az;
-    trU32[d + 11] = 0;
+    trU32[d + 11] = nData[ns + 0] >>> 0;
+    trU32[d + 12] = nData[ns + 1] >>> 0;
+    trU32[d + 13] = nData[ns + 2] >>> 0;
+    trU32[d + 14] = nData[ns + 3] >>> 0;
+    trU32[d + 15] = 0;
   }
 
   return {
@@ -1074,6 +1167,265 @@ function buildSunlitMuseum() {
 }
 
 // ============================================================================
+// WORLD 9 (id=8): CELESTIAL ORRERY HALL
+//   Grand Smooth-Domed Classical Observatory Rotunda
+//   Naturally showcases: Smooth-Normal Concentric Brass & Chrome Armillary Rings,
+//   Volumetric Oculus Sunbeams, Exact Analytic Crystal & Dichroic Celestial Spheres,
+//   Multiscatter GGX Gold/Brass/Bronze, Dark Polished Marble Zodiac Floor, &
+//   Walkable 2nd-Story Curved Observatory Mezzanine!
+// ============================================================================
+function buildCelestialOrrery() {
+  const mb = new MeshBuilder();
+  const mats = [
+    /* 0  */ makeMat({ base_color: [0.78, 0.73, 0.65], roughness: 0.36, proc_type: 15 }), // Honed Classical Travertine Rotunda Walls
+    /* 1  */ makeMat({ base_color: [0.06, 0.068, 0.085], roughness: 0.14, coat_weight: 0.85, coat_roughness: 0.03, coat_ior: 1.54, proc_type: 17 }), // Deep Navy-Obsidian Polished Zodiac Floor
+    /* 2  */ makeMat({ base_color: [0.92, 0.72, 0.32], roughness: 0.18, metallic: 1.0, specular_tint: [1.0, 0.88, 0.56], proc_type: 5 }), // Smooth Brushed 24k Astronomical Brass!
+    /* 3  */ makeMat({ base_color: [0.95, 0.96, 0.98], roughness: 0.03, metallic: 1.0, specular_tint: [0.98, 0.99, 1.0] }), // Mirror Platinum-Chrome Meridian Ring!
+    /* 4  */ makeMat({ base_color: [0.72, 0.44, 0.24], roughness: 0.26, metallic: 1.0, specular_tint: [0.96, 0.74, 0.48] }), // Antique Hammered Copper Ring
+    /* 5  */ makeMat({ base_color: [0.98, 0.99, 1.0], roughness: 0.005, ior: 1.72, transmission_weight: 0.98, dispersion_scale: 1.0, abbe_number: 22.0 }), // Dispersive Crystal Celestial Core & Lens!
+    /* 6  */ makeMat({ base_color: [0.95, 0.97, 1.0], roughness: 0.02, ior: 1.54, transmission_weight: 0.94, thin_film_thickness: 440.0, thin_film_ior: 1.75 }), // Iridescent Dichroic Planet Sphere 1
+    /* 7  */ makeMat({ base_color: [0.98, 0.94, 0.98], roughness: 0.02, ior: 1.54, transmission_weight: 0.94, thin_film_thickness: 560.0, thin_film_ior: 1.75 }), // Iridescent Dichroic Planet Sphere 2
+    /* 8  */ makeMat({ base_color: [0.14, 0.15, 0.17], roughness: 0.30, metallic: 1.0 }), // Dark Iron Structural Gallery Frame
+    /* 9  */ makeMat({ base_color: [0.85, 0.81, 0.74], roughness: 0.52, proc_type: 4 }), // Smooth Domed Plaster Vault
+    /* 10 */ makeMat({ base_color: [1.0, 0.84, 0.56], roughness: 0.2, emission_color: blackbodyRgb(2750), emission_strength: 16.0 }), // Warm Observatory Sconce Lantern
+    /* 11 */ makeMat({ base_color: [0.05, 0.08, 0.16], roughness: 0.22, coat_weight: 1.0, coat_roughness: 0.025, coat_ior: 1.56 }), // Deep Lapis-Lazuli Clearcoat Planet Sphere!
+  ];
+
+  // Circular Zodiac Floor (16-sided drum r=11.8) + Brass Concentric Floor Meridian Inlays
+  mb.addCylinder(0.0, -0.5, 0.0, 0.0, 12.2, 12.2, 24, 1, false);
+  mb.addTorus(0.0, 0.015, 0.0, 3.6, 0.035, 32, 6, 2, 0, 0);
+  mb.addTorus(0.0, 0.015, 0.0, 6.8, 0.035, 32, 6, 2, 0, 0);
+  mb.addTorus(0.0, 0.015, 0.0, 9.6, 0.035, 32, 6, 2, 0, 0);
+
+  // Central Monumental Stepped Travertine & Brass Orrery Pedestal (below floating armillary!)
+  mb.addCylinder(0.0, 0.0, 0.32, 0.0, 3.45, 3.35, 24, 0, true);
+  mb.addCylinder(0.0, 0.32, 0.38, 0.0, 3.25, 3.25, 24, 2, false);
+  mb.addCylinder(0.0, 0.38, 0.92, 0.0, 1.45, 1.25, 20, 1, true);
+  mb.addCylinder(0.0, 0.92, 1.04, 0.0, 1.32, 1.32, 20, 2, false);
+  // Sweeping brass cradle arcs holding the colossal armillary sphere aloft
+  mb.addCylinder(0.0, 1.04, 1.85, 0.0, 0.18, 0.10, 14, 2, false);
+
+  // COLOSSAL SMOOTH-SHADED CELESTIAL ARMILLARY ORRERY (center [0, 4.95, 0])
+  // Smooth vertex normals make every brass/chrome/copper meridian ring liquid-smooth!
+  mb.addTorus(0.0, 4.95, 0.0, 3.35, 0.14, 40, 14, 2, 0.35, 0.15);   // Outer 24k Brushed Brass Ecliptic Ring
+  mb.addTorus(0.0, 4.95, 0.0, 2.75, 0.11, 36, 12, 3, 1.25, -0.45);  // Mirror Platinum-Chrome Meridian Ring
+  mb.addTorus(0.0, 4.95, 0.0, 2.10, 0.10, 32, 12, 4, -0.68, 0.82);  // Antique Copper Equinoctial Ring
+  mb.addTorus(0.0, 4.95, 0.0, 1.42, 0.08, 28, 10, 2, 0.95, 1.35);   // Inner Golden Brass Orbit Ring
+  // Central cut-crystal faceted solar diamond suspended at [0, 4.95, 0]!
+  mb.addOctaCrystal(0.0, 4.95, 0.0, 0.56, 0.88, 0.56, 8, 5, 0.2);
+
+  // Exact Analytic Orbiting Celestial Spheres (100% mathematically smooth!) mounted along the armillary rings!
+  const spheres = [
+    { center: [2.75, 5.85, -1.55],  radius: 0.44, mat_id: 6,  flags: 0 }, // Dichroic thin-film ice giant
+    { center: [-2.45, 4.35, -1.85], radius: 0.38, mat_id: 11, flags: 0 }, // Deep lapis-lazuli clearcoat planet
+    { center: [1.85, 3.75, 1.65],   radius: 0.34, mat_id: 3,  flags: 0 }, // Mirror platinum moon
+    { center: [-1.55, 6.25, 1.45],  radius: 0.40, mat_id: 7,  flags: 0 }, // Dichroic magenta-amber sphere
+    { center: [0.45, 2.65, -1.95],  radius: 0.32, mat_id: 5,  flags: 0 }, // Pure dispersive crystal lens orb
+  ];
+
+  // 16-Sided Classical Rotunda Enclosure Walls + 16 Smooth Fluted Columns + 2nd-Floor Gallery Ring!
+  const R_WALL = 11.4;
+  const R_COL = 8.4;
+  const N_SEG = 16;
+  for (let i = 0; i < N_SEG; i++) {
+    const a0 = (i / N_SEG) * Math.PI * 2;
+    const a1 = ((i + 1) / N_SEG) * Math.PI * 2;
+    const am = (a0 + a1) * 0.5;
+    const wx0 = Math.cos(a0) * R_WALL, wz0 = Math.sin(a0) * R_WALL;
+    const wx1 = Math.cos(a1) * R_WALL, wz1 = Math.sin(a1) * R_WALL;
+    // Outer curved rotunda drum wall (y=0..7.4)
+    mb.addQuad([wx0, 0.0, wz0], [wx1, 0.0, wz1], [wx1, 7.5, wz1], [wx0, 7.5, wz0], 0);
+    // Upper balcony walkway slab segment (y=4.1..4.4, r=8.3..11.4)
+    const ix0 = Math.cos(a0) * 8.2, iz0 = Math.sin(a0) * 8.2;
+    const ix1 = Math.cos(a1) * 8.2, iz1 = Math.sin(a1) * 8.2;
+    mb.addQuad([ix0, 4.4, iz0], [wx0, 4.4, wz0], [wx1, 4.4, wz1], [ix1, 4.4, iz1], 1);
+    mb.addQuad([wx0, 4.1, wz0], [ix0, 4.1, iz0], [ix1, 4.1, iz1], [wx1, 4.1, wz1], 0);
+    mb.addQuad([ix0, 4.1, iz0], [ix1, 4.1, iz1], [ix1, 4.4, iz1], [ix0, 4.4, iz0], 2); // Brass gallery fascia!
+    // Gallery iron handrail
+    mb.addQuad([ix0, 5.28, iz0], [ix1, 5.28, iz1], [ix1, 5.36, iz1], [ix0, 5.36, iz0], 2);
+
+    // Smooth cylindrical classical travertine & brass columns at each vertex!
+    const cx = Math.cos(a0) * R_COL;
+    const cz = Math.sin(a0) * R_COL;
+    mb.addCylinder(cx, 0.0, 0.45, cz, 0.46, 0.42, 14, 0, true);
+    mb.addCylinder(cx, 0.45, 0.60, cz, 0.38, 0.34, 14, 2, false);
+    mb.addCylinder(cx, 0.60, 7.10, cz, 0.31, 0.28, 16, 0, true);
+    mb.addCylinder(cx, 7.10, 7.45, cz, 0.30, 0.46, 14, 2, false);
+
+    // Warm observatory wall sconces on alternating bays
+    if (i % 2 === 0) {
+      const sx = Math.cos(am) * (R_WALL - 0.35);
+      const sz = Math.sin(am) * (R_WALL - 0.35);
+      mb.addCylinder(sx, 2.35, 2.85, sz, 0.14, 0.18, 8, 10, false);
+      mb.addCylinder(sx, 2.25, 2.38, sz, 0.18, 0.12, 8, 2, false);
+    }
+  }
+
+  // Soaring Smooth Classical Rotunda Dome (y = 7.4..13.2) w/ Open Circular Astronomical Oculus (r = 3.2m)!
+  mb.addDomeShell(0.0, 7.4, 0.0, 11.45, 5.8, 0.28, 28, 10, 9);
+  // Burnished brass oculus compression ring catching the golden sunbeam!
+  mb.addTorus(0.0, 13.0, 0.0, 3.25, 0.18, 28, 10, 2, 0, 0);
+
+  // Lights: Subtle warm observatory sconces + oculus sky-fill (main sunbeam comes from real Nishita Sun + Volumetrics!)
+  const lights = [
+    makeAreaLight([0.0, 12.9, 0.0], [2.8, 0, 0], [0, 0, 2.8], [0.15, -0.98, 0.12], 140, [0.85, 0.92, 1.0], 5.5, 1),
+    makePointLight([0.0, 5.2, 0.0], 0.30, blackbodyRgb(3200), 95.0, 2),
+    makePointLight([0.0, 2.6, -10.5], 0.18, blackbodyRgb(2750), 85.0, 4),
+    makePointLight([0.0, 2.6,  10.5], 0.18, blackbodyRgb(2750), 85.0, 4),
+    makePointLight([-10.5, 2.6, 0.0], 0.18, blackbodyRgb(2750), 85.0, 4),
+    makePointLight([10.5,  2.6, 0.0], 0.18, blackbodyRgb(2750), 85.0, 4),
+  ];
+
+  const bookmarks = [
+    { pos: [0.0, 1.72, -7.2],  yaw: 0.0,   pitch: 0.28 },
+    { pos: [-5.8, 2.25, -5.2], yaw: 0.78,  pitch: 0.30 },
+    { pos: [0.0, 6.12, -9.5],  yaw: 0.0,   pitch: -0.10 },
+    { pos: [3.8, 4.95, -4.4],  yaw: -0.72, pitch: 0.02 },
+  ];
+
+  return {
+    mb, mats, lights, spheres, bookmarks,
+    floorHeightFn: (x, z, curFootY) => {
+      const r = Math.hypot(x, z);
+      if (r >= 8.1 && curFootY > 2.4) return 4.4;
+      return 0.0;
+    },
+    bounds: { xMin: -10.6, xMax: 10.6, zMin: -10.6, zMax: 10.6 },
+  };
+}
+
+// ============================================================================
+// WORLD 10 (id=9): SUNKEN CATHEDRAL OF LIGHT
+//   Monumental Flooded Vaulted Stone Nave w/ Volumetric God-Rays & Dichroic Lancets
+//   Naturally showcases: Volumetric Cathedral Sunbeams, Tall Dichroic Thin-Film
+//   Lancet Windows, Transparent Shadows, Rippling Flooded Flagstone Water Mirror,
+//   Smooth Vaulted Stone Ribs, Hammered-Bronze Braziers & Crystal Altar Monstrance!
+// ============================================================================
+function buildSunkenCathedral() {
+  const mb = new MeshBuilder();
+  const mats = [
+    /* 0  */ makeMat({ base_color: [0.28, 0.27, 0.25], roughness: 0.56, proc_type: 13 }), // Weathered Cathedral Ashlar Masonry
+    /* 1  */ makeMat({ base_color: [0.16, 0.17, 0.19], roughness: 0.28, proc_type: 16 }), // Submerged Wet Cathedral Slate Flagstones
+    /* 2  */ makeMat({ base_color: [0.76, 0.88, 0.90], roughness: 0.012, ior: 1.333, transmission_weight: 0.97, proc_type: 10 }), // Mirror-Calm Flooded Nave Water
+    /* 3  */ makeMat({ base_color: [0.92, 0.72, 0.30], roughness: 0.20, metallic: 1.0, specular_tint: [1.0, 0.88, 0.58], proc_type: 5 }), // Burnished Altar Gold & Brass
+    /* 4  */ makeMat({ base_color: [0.18, 0.16, 0.15], roughness: 0.36, metallic: 1.0 }), // Forged Cathedral Ironwork
+    /* 5  */ makeMat({ base_color: [0.98, 0.99, 1.0], roughness: 0.006, ior: 1.68, transmission_weight: 0.98, dispersion_scale: 1.0, abbe_number: 24.0 }), // Altar Dispersive Crystal Monstrance!
+    /* 6  */ makeMat({ base_color: [0.95, 0.97, 1.0], roughness: 0.02, ior: 1.52, transmission_weight: 0.93, thin_film_thickness: 430.0, thin_film_ior: 1.72 }), // Dichroic Stained Lancet Glass A (Cyan-Gold)
+    /* 7  */ makeMat({ base_color: [0.98, 0.94, 0.98], roughness: 0.02, ior: 1.52, transmission_weight: 0.93, thin_film_thickness: 540.0, thin_film_ior: 1.72 }), // Dichroic Stained Lancet Glass B (Amber-Violet)
+    /* 8  */ makeMat({ base_color: [1.0, 0.66, 0.24], roughness: 0.2, emission_color: blackbodyRgb(2050), emission_strength: 20.0 }), // Flickering Sanctuary Brazier Fire
+    /* 9  */ makeMat({ base_color: [0.78, 0.74, 0.68], roughness: 0.34, proc_type: 15 }), // Carved Limestone Processional Causeway & Altar
+  ];
+
+  // Flooded Nave Flagstone Basin Floor (y = -0.22) + Mirror-Calm Rippling Water Sheet (y = -0.04)
+  mb.addBox([-10.4, -0.55, -14.4], [10.4, -0.22, 16.4], 1, false);
+  mb.addQuad([-10.0, -0.04, -14.0], [-10.0, -0.04, 16.0], [10.0, -0.04, 16.0], [10.0, -0.04, -14.0], 2);
+
+  // Central Raised Carved-Limestone Processional Causeway (x: -2.0..2.0, z: -13.5..9.5, y = 0.06)
+  mb.addBox([-2.0, -0.22, -13.8], [2.0, 0.06, 9.6], 9, false);
+  // Stepped Raised Sanctuary Altar Platform (z: 9.6..15.2, y = 0.42)
+  mb.addBox([-4.8, -0.22, 9.6], [4.8, 0.24, 15.6], 9, false);
+  mb.addBox([-3.6, 0.24, 10.6], [3.6, 0.46, 15.2], 9, false);
+
+  // Outer Nave Walls w/ 5 Soaring 7.2m Tall Lancet Window Openings on BOTH Sides (catch low-angle sunbeams!)
+  mb.addBox([-10.4, 0.0, -14.4], [-9.7, 1.55, 16.4], 0, true); // West lower wall
+  mb.addBox([9.7, 0.0, -14.4], [10.4, 1.55, 16.4], 0, true);   // East lower wall
+  mb.addBox([-10.4, 8.6, -14.4], [-9.7, 10.0, 16.4], 0, false); // West clerestory cornice
+  mb.addBox([9.7, 8.6, -14.4], [10.4, 10.0, 16.4], 0, false);   // East clerestory cornice
+
+  // 6 Monumental Cathedral Nave Bays (z: -12 -> +13, spacing 5.0m)
+  for (let bay = 0; bay < 6; bay++) {
+    const bz = -12.0 + bay * 5.0;
+    // Massive exterior masonry piers between tall lancet windows
+    mb.addBox([-10.4, 1.55, bz - 0.85], [-9.65, 8.6, bz + 0.85], 0, true);
+    mb.addBox([9.65, 1.55, bz - 0.85], [10.4, 8.6, bz + 0.85], 0, true);
+
+    // Tall Smooth Nave Columns flanking the central processional walkway (x = ±4.8)!
+    for (const sx of [-4.8, 4.8]) {
+      mb.addBox([sx - 0.62, -0.22, bz - 0.62], [sx + 0.62, 0.52, bz + 0.62], 0, true);
+      mb.addCylinder(sx, 0.52, 8.45, bz, 0.44, 0.40, 16, 0, true);
+      mb.addCylinder(sx, 8.45, 8.85, bz, 0.42, 0.60, 14, 9, false);
+    }
+
+    // Soaring Smooth Stone Vault Ribs spanning the 20m Cathedral Nave!
+    mb.addVaultRibZ(0.0, 8.6, 9.8, 4.6, bz - 0.34, bz + 0.34, 0.52, 16, 0);
+
+    // Dichroic Thin-Film Stained Lancet Glass Panels between piers (transparent shadows -> colored volumetric sunbeams!)
+    if (bay < 5) {
+      const zWin0 = bz + 0.85;
+      const zWin1 = bz + 4.15;
+      const zMid = (zWin0 + zWin1) * 0.5;
+      const gMat = (bay % 2 === 0) ? 6 : 7;
+      // Central slender iron lancet mullion
+      mb.addBox([-10.1, 1.55, zMid - 0.08], [-9.92, 8.6, zMid + 0.08], 4, false);
+      mb.addBox([9.92, 1.55, zMid - 0.08], [10.1, 8.6, zMid + 0.08], 4, false);
+      // Tall single-sheet dichroic glass lancets (let sunbeams stream directly into misty nave!)
+      mb.addQuad([-10.0, 1.55, zWin0], [-10.0, 1.55, zWin1], [-10.0, 8.6, zWin1], [-10.0, 8.6, zWin0], gMat);
+      mb.addQuad([10.0, 1.55, zWin1], [10.0, 1.55, zWin0], [10.0, 8.6, zWin0], [10.0, 8.6, zWin1], gMat);
+    }
+  }
+
+  // Vaulted Stone Nave Roof Shell (leaving narrow clerestory light-slits along the crown for crisp ceiling bounce!)
+  mb.addVaultRibZ(0.0, 8.95, 10.1, 4.75, -14.2, 16.2, 0.25, 16, 0);
+
+  // South Entrance Wall (solid stone backdrop behind camera)
+  mb.addBox([-10.4, 0.0, -14.5], [10.4, 13.8, -13.8], 0, true);
+
+  // North Apse Sanctuary Wall w/ Soaring Circular Rose Window Opening (center [0, 7.6, 15.8], r = 2.8m)!
+  mb.addBox([-10.4, 0.0, 15.6], [-2.8, 13.8, 16.4], 0, true);
+  mb.addBox([2.8, 0.0, 15.6], [10.4, 13.8, 16.4], 0, true);
+  mb.addBox([-2.8, 0.0, 15.6], [2.8, 4.8, 16.4], 0, true);
+  mb.addBox([-2.8, 10.4, 15.6], [2.8, 13.8, 16.4], 0, true);
+  // Smooth Burnished-Gold & Iron Rose Window Wheel + Dichroic Glass Disc!
+  mb.addTorus(0.0, 7.6, 15.85, 2.75, 0.16, 28, 10, 4, Math.PI * 0.5, 0);
+  mb.addTorus(0.0, 7.6, 15.85, 1.35, 0.10, 24, 8, 3, Math.PI * 0.5, 0);
+  mb.addQuad([-2.75, 4.85, 15.95], [2.75, 4.85, 15.95], [2.75, 10.35, 15.95], [-2.75, 10.35, 15.95], 6);
+
+  // HERO ALTAR PIECE ([0, 0.46, 12.6]): MONUMENTAL CRYSTAL & BURNISHED-GOLD MONSTRANCE!
+  mb.addBox([-1.4, 0.46, 11.7], [1.4, 1.48, 13.5], 9, true); // Carved limestone altar table
+  mb.addCylinder(0.0, 1.48, 2.25, 12.6, 0.24, 0.12, 14, 3, false); // Gold pedestal stem
+  mb.addTorus(0.0, 3.65, 12.6, 1.38, 0.13, 32, 12, 3, Math.PI * 0.5, 0); // Smooth vertical gold halo ring!
+  mb.addTorus(0.0, 3.65, 12.6, 0.92, 0.08, 28, 10, 3, Math.PI * 0.5, 0.35); // Tilted inner gold ring
+  mb.addOctaCrystal(0.0, 3.65, 12.6, 0.46, 0.95, 0.46, 8, 5, 0.25); // Cut-crystal dispersive monstrance heart!
+
+  // 4 Forged-Iron & Gold Sanctuary Fire Braziers lining the Flooded Causeway (warm equiangular firelight halos!)
+  for (const bz of [-4.5, 5.5]) {
+    for (const sx of [-2.45, 2.45]) {
+      mb.addCylinder(sx, -0.22, 0.65, bz, 0.34, 0.24, 12, 0, true);
+      mb.addCylinder(sx, 0.65, 1.25, bz, 0.16, 0.42, 14, 4, true);
+      mb.addTorus(sx, 1.26, bz, 0.42, 0.045, 18, 8, 3, 0, 0);
+      mb.addCylinder(sx, 1.18, 1.38, bz, 0.28, 0.18, 10, 8, false); // Glowing fire embers!
+    }
+  }
+
+  // Lights: Warm Sanctuary Braziers contrasting with soaring Golden/Dichroic Volumetric Sunbeams!
+  const lights = [
+    makePointLight([-2.45, 1.62, -4.5], 0.22, blackbodyRgb(2050), 130.0, 4),
+    makePointLight([2.45,  1.62, -4.5], 0.22, blackbodyRgb(2050), 130.0, 4),
+    makePointLight([-2.45, 1.62,  5.5], 0.22, blackbodyRgb(2050), 145.0, 4),
+    makePointLight([2.45,  1.62,  5.5], 0.22, blackbodyRgb(2050), 145.0, 4),
+    makeAreaLight([0.0, 7.6, 15.3], [2.4, 0, 0], [0, 2.4, 0], [0, 0, -1], 130, [0.72, 0.86, 1.0], 11.0, 1),
+  ];
+
+  const bookmarks = [
+    { pos: [0.0, 1.76, -11.8], yaw: 0.0,   pitch: 0.08 },
+    { pos: [-2.8, 1.85, 6.2],  yaw: 0.42,  pitch: 0.14 },
+    { pos: [-7.4, 1.72, -7.2], yaw: 0.46,  pitch: 0.08 },
+    { pos: [0.0, 2.15, 7.2],   yaw: 0.0,   pitch: 0.22 },
+  ];
+
+  return {
+    mb, mats, lights, spheres: [], bookmarks,
+    floorHeightFn: (x, z) => {
+      if (z >= 10.5 && Math.abs(x) <= 3.6) return 0.46;
+      if (z >= 9.5 && Math.abs(x) <= 4.8) return 0.24;
+      if (Math.abs(x) <= 2.05 && z >= -13.6 && z <= 9.6) return 0.06;
+      return -0.18;
+    },
+    bounds: { xMin: -9.2, xMax: 9.2, zMin: -13.2, zMax: 14.5 },
+  };
+}
+
+// ============================================================================
 // Turbo Extra-World Controller (drop-in parity with WASM camera/walk/uniforms)
 // ============================================================================
 export class TurboExtraWorldController {
@@ -1112,6 +1464,8 @@ export class TurboExtraWorldController {
     if (levelId === 5) scene = buildPrismConservatory();
     else if (levelId === 6) scene = buildObsidianBathhouse();
     else if (levelId === 7) scene = buildSunlitMuseum();
+    else if (levelId === 8) scene = buildCelestialOrrery();
+    else if (levelId === 9) scene = buildSunkenCathedral();
     else {
       this.active = false;
       this.levelId = -1;

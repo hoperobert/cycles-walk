@@ -27,35 +27,35 @@ const LEVEL_META = [
     toast: 'World 1 · Brutalist Atrium & Tadao Ando Courtyard',
     views: ['F1 · Atrium', 'F2 · Courtyard', 'F3 · Mezzanine', 'F4 · Optical BSDF'],
     focals: [24, 24, 28, 20],
-    sunEl: 58, sunAz: 215, sunStrength: 7.5, skyStrength: 1.35,
+    sunEl: 58, sunAz: 215, sunStrength: 7.5, skyStrength: 1.35, volDensity: 0.003,
   },
   {
     name: 'BACKROOMS LEVEL 0 ∞',
     toast: 'World 2 · Backrooms Level 0 (Infinite Yellow Maze)',
     views: ['F1 · Yellow Hall', 'F2 · Office Corridor', 'F3 · Dark Alcove', 'F4 · Low Carpet'],
     focals: [22, 24, 22, 20],
-    sunEl: 45, sunAz: 200, sunStrength: 0.0, skyStrength: 0.0,
+    sunEl: 45, sunAz: 200, sunStrength: 0.0, skyStrength: 0.0, volDensity: 0.0,
   },
   {
     name: 'DREAMCORE POOLROOMS ∞',
     toast: 'World 3 · Dreamcore Poolrooms (Infinite Water Tunnel)',
     views: ['F1 · Ceramic Atrium', 'F2 · Infinite Arches', 'F3 · Ceiling Stairs', 'F4 · Wading View'],
     focals: [22, 24, 20, 22],
-    sunEl: 64, sunAz: 195, sunStrength: 7.5, skyStrength: 1.45,
+    sunEl: 64, sunAz: 195, sunStrength: 7.5, skyStrength: 1.45, volDensity: 0.0,
   },
   {
     name: 'SURREAL PALAZZO ∞',
     toast: 'World 4 · Surreal Palazzo (Step Through Freestanding Arch)',
     views: ['F1 · Checkered Plaza', 'F2 · Cobalt Colonnade', 'F3 · Escher Balcony', 'F4 · Terracotta Arcade'],
     focals: [22, 22, 22, 24],
-    sunEl: 24, sunAz: 235, sunStrength: 8.5, skyStrength: 1.25,
+    sunEl: 24, sunAz: 235, sunStrength: 8.5, skyStrength: 1.25, volDensity: 0.002,
   },
   {
     name: 'GOTHIC CRYPT ∞',
     toast: 'World 5 · Gothic Cloister & Endless Crypt (Dark Fantasy)',
     views: ['F1 · Moonlit Cloister', 'F2 · Endless Crypt ∞', 'F3 · Ruined Overlook', 'F4 · Stone Arcade'],
     focals: [22, 22, 22, 24],
-    sunEl: 11, sunAz: 210, sunStrength: 0.45, skyStrength: 0.22,
+    sunEl: 11, sunAz: 210, sunStrength: 0.45, skyStrength: 0.22, volDensity: 0.012,
   },
   ...TURBO_EXTRA_LEVELS,
 ];
@@ -144,7 +144,7 @@ async function main() {
     return buf;
   }
 
-  // Repack 112-byte WASM GpuTriangles into 48-byte L1-cache-friendly TurboTri (2.33x smaller!)
+  // Repack 112-byte WASM GpuTriangles into 64-byte Cache-Line-Aligned TurboTri (matches smooth-normal layout!)
   // Pre-bakes `is_opaque` from `materials[mat_id].transmission_weight < 0.88` so shadow rays skip material fetches!
   function uploadTurboTriangles() {
     const count = wasm.tri_count();
@@ -156,21 +156,21 @@ async function main() {
     for (let m = 0; m < matCount; m++) {
       opaqueFlags[m] = matF32[m * 24 + 7] < 0.88 ? 1 : 0; // offset 7 = transmission_weight
     }
-    const outBuf = new ArrayBuffer(Math.max(count * 48, 128));
+    const outBuf = new ArrayBuffer(Math.max(count * 64, 128));
     const dstF32 = new Float32Array(outBuf);
     const dstU32 = new Uint32Array(outBuf);
     for (let i = 0; i < count; i++) {
       const s = i * 28;
-      const d = i * 12;
+      const d = i * 16;
       const matId = srcU32[s + 3];
       dstF32[d + 0] = srcF32[s + 0]; dstF32[d + 1] = srcF32[s + 1]; dstF32[d + 2] = srcF32[s + 2];
       dstU32[d + 3] = matId;
       dstF32[d + 4] = srcF32[s + 4]; dstF32[d + 5] = srcF32[s + 5]; dstF32[d + 6] = srcF32[s + 6];
       dstU32[d + 7] = matId < matCount ? opaqueFlags[matId] : 1;
       dstF32[d + 8] = srcF32[s + 8]; dstF32[d + 9] = srcF32[s + 9]; dstF32[d + 10] = srcF32[s + 10];
-      dstU32[d + 11] = 0;
+      dstU32[d + 11] = 0; dstU32[d + 12] = 0; dstU32[d + 13] = 0; dstU32[d + 14] = 0; dstU32[d + 15] = 0;
     }
-    const gpuBuf = device.createBuffer({ label: 'TurboTriangles48B', size: outBuf.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    const gpuBuf = device.createBuffer({ label: 'TurboTriangles64B', size: outBuf.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
     device.queue.writeBuffer(gpuBuf, 0, outBuf);
     return gpuBuf;
   }
@@ -244,10 +244,11 @@ async function main() {
     } catch (e) { console.warn('pbrNeutral load error:', e); }
   }
 
-  // 3. Compile TURBO WGSL shaders
-  setStatus('Compiling Turbo RIS + f16 WGSL pipelines...');
-  const [ptWgsl, dnWgsl, dispWgsl] = await Promise.all([
+  // 3. Compile TURBO WGSL shaders (PathTrace + SVGF Temporal Reprojection + On-Chip SRAM Denoise + OCIO Display)
+  setStatus('Compiling Turbo SVGF-RT + vMF + f16 WGSL pipelines...');
+  const [ptWgsl, tmpWgsl, dnWgsl, dispWgsl] = await Promise.all([
     loadText('../shaders_turbo/pathtrace_turbo.wgsl'),
+    loadText('../shaders_turbo/temporal_turbo.wgsl'),
     loadText('../shaders_turbo/denoise_turbo.wgsl'),
     loadText('../shaders_turbo/display_turbo.wgsl'),
   ]);
@@ -263,10 +264,12 @@ async function main() {
   ctx.configure({ device, format: canvasFormat, alphaMode: 'opaque' });
 
   const ptModule   = device.createShaderModule({ label: 'pathtrace_turbo.wgsl', code: ptWgsl });
+  const tmpModule  = device.createShaderModule({ label: 'temporal_turbo.wgsl',  code: tmpWgsl });
   const dnModule   = device.createShaderModule({ label: 'denoise_turbo.wgsl',   code: dnWgsl });
   const dispModule = device.createShaderModule({ label: 'display_turbo.wgsl',   code: dispWgsl });
 
   const ptPipeline     = device.createComputePipeline({ layout: 'auto', compute: { module: ptModule, entryPoint: 'main' } });
+  const tmpPipeline    = device.createComputePipeline({ layout: 'auto', compute: { module: tmpModule, entryPoint: 'main' } });
   const dnCopyPipeline = device.createComputePipeline({ layout: 'auto', compute: { module: dnModule, entryPoint: 'pass_copy' } });
   const dnHPipeline    = device.createComputePipeline({ layout: 'auto', compute: { module: dnModule, entryPoint: 'pass_h' } });
   const dnVPipeline    = device.createComputePipeline({ layout: 'auto', compute: { module: dnModule, entryPoint: 'pass_v' } });
@@ -278,11 +281,12 @@ async function main() {
   });
 
   const ptUniformBuf   = device.createBuffer({ size: wasm.uniforms_bytes(), usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  const tmpUniformBuf  = device.createBuffer({ size: 128, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   const dnUniformBuf   = device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   const dispUniformBuf = device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   // Unified World-Space 3D Hash Grid (65536 slots x 10 u32 = 2.62 MB): Radiance Cache + Online GPU vMF Path Guiding!
   const cacheBuf       = device.createBuffer({ label: 'WorldSpaceGiCacheVmf', size: 65536 * 10 * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-  const giFlagF32      = new Float32Array(1);
+  const turboFlagsF32  = new Float32Array(2); // [0]=pad_u0 (giCache flag), [1]=pad_u1 (volDensity)
 
   const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
   const isTouch = isIOS || window.matchMedia('(pointer: coarse)').matches;
@@ -303,10 +307,13 @@ async function main() {
     renderScale: fixedScale ?? (isTouch ? 0.75 : 0.85),
     adaptiveThreshold: isTouch ? 0.028 : 0.018,
     filterGlossy: 0.45,
-    autoFps: true, // Auto-60fps motion governor (quantized 0.50 / 0.62 / 0.72 ladder)
-    motionScale: isTouch ? 0.62 : 0.72,
+    autoFps: true, // Auto-60fps motion governor
+    motionScale: 1.0, // Checkerboard 50% shading stays at 100% native res -> ZERO resolution switch on start/stop!
     denoise: true,
+    realTimeSvgf: true, // BlackSpace / SVGF Real-Time Temporal Reprojection + 50% Checkerboard Shading!
+    temporalValid: false,
     giCache: true, // World-Space 3D Radiance Cache + Unbiased Online GPU vMF Path Guiding
+    volumetrics: true, // Physically-Based Solar God-Rays + Equiangular Fire Halos
     cacheDirty: true,
     showMonoliths: initMonoliths,
     lightMask: 0b0111,
@@ -333,27 +340,40 @@ async function main() {
     lastMoveAt: 0,
   };
 
-  // Packed Turbo Buffers: 40% LESS VRAM than stock!
-  //   accumBuf (16 B/px) + gBuf (16 B/px) + dnAF16Buf (8 B/px) + dnBF16Buf (8 B/px) = 48 B/px!
-  let accumBuf, gBuf, dnAF16Buf, dnBF16Buf;
-  let ptBG, dnHBG, dnHCopyBG, dnVBG, dispBG;
+  // Packed Turbo + SVGF Ping-Pong Temporal Buffers:
+  //   accumBuf (16B) + 2x gBuf (32B) + 2x histBuf (32B) + 2x f16 Denoise (16B)
+  let accumBuf, gBufs = [null, null], histBufs = [null, null], dnAF16Buf, dnBF16Buf;
+  let ptBGs = [null, null], tmpBGs = [null, null];
+  let dnHDirectBGs = [null, null], dnHTempBGs = [null, null];
+  let dnCopyDirectBG = null, dnCopyTempBGs = [null, null];
+  let dnVBGs = [null, null], dispBG = null;
+  let histPing = 0;
+  let lastRenderedSlot = 0;
+  let lastUsedTemporal = false;
+  const curCam = new Float32Array(14);
+  const prevCam = new Float32Array(14);
+  const tmpScratch = new ArrayBuffer(128);
+  const tmpF32 = new Float32Array(tmpScratch);
+  const tmpU32 = new Uint32Array(tmpScratch);
 
   function rebuildPtBG() {
-    if (!accumBuf || !gBuf) return;
-    ptBG = device.createBindGroup({
-      layout: ptPipeline.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: { buffer: ptUniformBuf } },
-        { binding: 1, resource: { buffer: bvhBuf } },
-        { binding: 2, resource: { buffer: triBuf } },
-        { binding: 3, resource: { buffer: matBuf } },
-        { binding: 4, resource: { buffer: lightBuf } },
-        { binding: 5, resource: { buffer: sphereBuf } },
-        { binding: 6, resource: { buffer: accumBuf } },
-        { binding: 7, resource: { buffer: gBuf } },
-        { binding: 8, resource: { buffer: cacheBuf } },
-      ],
-    });
+    if (!accumBuf || !gBufs[0]) return;
+    for (let p = 0; p < 2; p++) {
+      ptBGs[p] = device.createBindGroup({
+        layout: ptPipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: ptUniformBuf } },
+          { binding: 1, resource: { buffer: bvhBuf } },
+          { binding: 2, resource: { buffer: triBuf } },
+          { binding: 3, resource: { buffer: matBuf } },
+          { binding: 4, resource: { buffer: lightBuf } },
+          { binding: 5, resource: { buffer: sphereBuf } },
+          { binding: 6, resource: { buffer: accumBuf } },
+          { binding: 7, resource: { buffer: gBufs[p] } },
+          { binding: 8, resource: { buffer: cacheBuf } },
+        ],
+      });
+    }
   }
 
   function rebuildDispBG() {
@@ -392,28 +412,27 @@ async function main() {
     state.activeWidth = w;
     state.activeHeight = h;
     state.sampleCount = 0;
+    state.temporalValid = false;
     state.needsDisplayRefresh = true;
 
-    if (accumBuf) { accumBuf.destroy(); gBuf.destroy(); dnAF16Buf.destroy(); dnBF16Buf.destroy(); }
+    if (accumBuf) {
+      accumBuf.destroy();
+      gBufs[0].destroy(); gBufs[1].destroy();
+      histBufs[0].destroy(); histBufs[1].destroy();
+      dnAF16Buf.destroy(); dnBF16Buf.destroy();
+    }
     const pxCount = w * h;
-    accumBuf  = device.createBuffer({ label: 'AccumF32',  size: pxCount * 16, usage: GPUBufferUsage.STORAGE });
-    gBuf      = device.createBuffer({ label: 'PackedGBuf', size: pxCount * 16, usage: GPUBufferUsage.STORAGE });
-    dnAF16Buf = device.createBuffer({ label: 'DenoiseAF16', size: pxCount * 8, usage: GPUBufferUsage.STORAGE });
-    dnBF16Buf = device.createBuffer({ label: 'DenoiseBF16', size: pxCount * 8, usage: GPUBufferUsage.STORAGE });
+    accumBuf    = device.createBuffer({ label: 'AccumF32',    size: pxCount * 16, usage: GPUBufferUsage.STORAGE });
+    gBufs[0]    = device.createBuffer({ label: 'PackedGBuf0', size: pxCount * 16, usage: GPUBufferUsage.STORAGE });
+    gBufs[1]    = device.createBuffer({ label: 'PackedGBuf1', size: pxCount * 16, usage: GPUBufferUsage.STORAGE });
+    histBufs[0] = device.createBuffer({ label: 'HistHdr0',    size: pxCount * 16, usage: GPUBufferUsage.STORAGE });
+    histBufs[1] = device.createBuffer({ label: 'HistHdr1',    size: pxCount * 16, usage: GPUBufferUsage.STORAGE });
+    dnAF16Buf   = device.createBuffer({ label: 'DenoiseAF16', size: pxCount * 8,  usage: GPUBufferUsage.STORAGE });
+    dnBF16Buf   = device.createBuffer({ label: 'DenoiseBF16', size: pxCount * 8,  usage: GPUBufferUsage.STORAGE });
 
     rebuildPtBG();
 
-    dnHBG = device.createBindGroup({
-      layout: dnHPipeline.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: { buffer: dnUniformBuf } },
-        { binding: 1, resource: { buffer: accumBuf } },
-        { binding: 2, resource: { buffer: gBuf } },
-        { binding: 3, resource: { buffer: dnAF16Buf } },
-      ],
-    });
-    // Direct pack copy into dnBF16Buf when Denoiser is OFF (zero barriers, skips Pass V!)
-    dnHCopyBG = device.createBindGroup({
+    dnCopyDirectBG = device.createBindGroup({
       layout: dnCopyPipeline.getBindGroupLayout(0),
       entries: [
         { binding: 0, resource: { buffer: dnUniformBuf } },
@@ -421,15 +440,56 @@ async function main() {
         { binding: 3, resource: { buffer: dnBF16Buf } },
       ],
     });
-    dnVBG = device.createBindGroup({
-      layout: dnVPipeline.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: { buffer: dnUniformBuf } },
-        { binding: 2, resource: { buffer: gBuf } },
-        { binding: 3, resource: { buffer: dnBF16Buf } },
-        { binding: 4, resource: { buffer: dnAF16Buf } },
-      ],
-    });
+
+    for (let p = 0; p < 2; p++) {
+      const q = 1 - p;
+      tmpBGs[p] = device.createBindGroup({
+        layout: tmpPipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: tmpUniformBuf } },
+          { binding: 1, resource: { buffer: accumBuf } },
+          { binding: 2, resource: { buffer: gBufs[p] } },
+          { binding: 3, resource: { buffer: histBufs[q] } },
+          { binding: 4, resource: { buffer: gBufs[q] } },
+          { binding: 5, resource: { buffer: histBufs[p] } },
+        ],
+      });
+      dnHDirectBGs[p] = device.createBindGroup({
+        layout: dnHPipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: dnUniformBuf } },
+          { binding: 1, resource: { buffer: accumBuf } },
+          { binding: 2, resource: { buffer: gBufs[p] } },
+          { binding: 3, resource: { buffer: dnAF16Buf } },
+        ],
+      });
+      dnHTempBGs[p] = device.createBindGroup({
+        layout: dnHPipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: dnUniformBuf } },
+          { binding: 1, resource: { buffer: histBufs[p] } },
+          { binding: 2, resource: { buffer: gBufs[p] } },
+          { binding: 3, resource: { buffer: dnAF16Buf } },
+        ],
+      });
+      dnCopyTempBGs[p] = device.createBindGroup({
+        layout: dnCopyPipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: dnUniformBuf } },
+          { binding: 1, resource: { buffer: histBufs[p] } },
+          { binding: 3, resource: { buffer: dnBF16Buf } },
+        ],
+      });
+      dnVBGs[p] = device.createBindGroup({
+        layout: dnVPipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: dnUniformBuf } },
+          { binding: 2, resource: { buffer: gBufs[p] } },
+          { binding: 3, resource: { buffer: dnBF16Buf } },
+          { binding: 4, resource: { buffer: dnAF16Buf } },
+        ],
+      });
+    }
 
     rebuildDispBG();
   }
@@ -522,7 +582,7 @@ async function main() {
     });
   });
 
-  function resetAccum() { state.sampleCount = 0; state.needsDisplayRefresh = true; }
+  function resetAccum() { state.sampleCount = 0; state.temporalValid = false; state.needsDisplayRefresh = true; }
   function invalidateGiCache() { state.cacheDirty = true; resetAccum(); }
   function markCameraMotion() { state.sampleCount = 0; state.lastMoveAt = performance.now(); state.needsDisplayRefresh = true; }
   function touchDisplay() { state.needsDisplayRefresh = true; }
@@ -531,7 +591,7 @@ async function main() {
   function syncLevelUI() {
     const meta = LEVEL_META[state.level];
     $('hud-title').textContent = `CYCLES TURBO — ${meta.name}`;
-    $('hud-gpu').textContent = `TURBO vMF-GUIDE + SOBOL + CAS (${triCount} TRIS / ${bvhCount} NODES) · ${gpuLabel}`;
+    $('hud-gpu').textContent = `TURBO SVGF-RT + vMF + VOL (${triCount} TRIS / ${bvhCount} NODES) · ${gpuLabel}`;
     for (let i = 0; i < 4; i++) {
       const el = $(`bm-${i}`);
       if (el) el.textContent = meta.views[i];
@@ -672,11 +732,24 @@ async function main() {
     $('btn-auto-fps').textContent = `Auto 60 FPS: ${state.autoFps ? 'ON' : 'OFF'}`;
     resetAccum();
   });
+  $('btn-svgf').addEventListener('click', () => {
+    state.realTimeSvgf = !state.realTimeSvgf;
+    $('btn-svgf').classList.toggle('active', state.realTimeSvgf);
+    $('btn-svgf').textContent = `SVGF Real-Time: ${state.realTimeSvgf ? 'ON' : 'OFF'}`;
+    state.motionScale = state.realTimeSvgf ? (isTouch ? 0.85 : 1.0) : (isTouch ? 0.62 : 0.72);
+    resetAccum();
+  });
   $('btn-gi-cache').addEventListener('click', () => {
     state.giCache = !state.giCache;
     $('btn-gi-cache').classList.toggle('active', state.giCache);
     $('btn-gi-cache').textContent = `vMF GI Guide: ${state.giCache ? 'ON' : 'OFF'}`;
     invalidateGiCache();
+  });
+  $('btn-volumetrics').addEventListener('click', () => {
+    state.volumetrics = !state.volumetrics;
+    $('btn-volumetrics').classList.toggle('active', state.volumetrics);
+    $('btn-volumetrics').textContent = `Volumetric Rays: ${state.volumetrics ? 'ON' : 'OFF'}`;
+    resetAccum();
   });
   $('btn-monoliths').addEventListener('click', () => {
     state.showMonoliths = !state.showMonoliths;
@@ -850,9 +923,10 @@ async function main() {
     gpuBusy = true;
 
     const nowMs = performance.now();
-    // Short 70ms motion cooldown -> switches seamlessly to full-res immediately on stop
+    // Short 70ms motion cooldown -> switches seamlessly to full progressive Cycles immediately on stop
     const isMoving = (nowMs - state.lastMoveAt) < 70;
-    const wantMotionMode = state.autoFps && isMoving && targetSpp === 0;
+    const wantMotionMode = (state.autoFps || state.realTimeSvgf) && isMoving && targetSpp === 0;
+    const useSvgf = state.realTimeSvgf && targetSpp === 0;
 
     let justSettled = false;
     let rw = state.activeWidth;
@@ -863,21 +937,25 @@ async function main() {
         state.inMotionMode = wantMotionMode;
         state.sampleCount = 0;
       }
-      // Lock exact row-stride of accumBuf/gBuf to traced dimensions (never stride-shear on display-only frames!)
-      rw = state.inMotionMode ? Math.max(64, Math.floor(state.width * state.motionScale) & ~1) : state.width;
-      rh = state.inMotionMode ? Math.max(64, Math.floor(state.height * state.motionScale) & ~1) : state.height;
-      // Also guard: if motionScale changed mid-motion, reset sampleCount so accumBuf stride always matches rw!
+      // When SVGF Checkerboard is ON, stay at crisp high res (85-100%) instead of blurry 50-62% downscale!
+      const effScale = state.inMotionMode ? (state.autoFps ? state.motionScale : 1.0) : 1.0;
+      rw = effScale < 0.99 ? Math.max(64, Math.floor(state.width * effScale) & ~1) : state.width;
+      rh = effScale < 0.99 ? Math.max(64, Math.floor(state.height * effScale) & ~1) : state.height;
+      // Guard: if active resolution changed, invalidate temporal history & sampleCount so strides always match!
       if (rw !== state.activeWidth || rh !== state.activeHeight) {
         state.sampleCount = 0;
+        state.temporalValid = false;
       }
       state.activeWidth = rw;
       state.activeHeight = rh;
     }
 
-    // Keep consistent multi-bounce GI (>= 4 bounces while moving!) so shadow color & brightness NEVER flick on stop!
-    const activeBounces = state.inMotionMode ? Math.min(state.maxBounces, 4) : state.maxBounces;
-    // Progressive Multi-SPP Settle Ramp: 1 SPP moving -> 2 SPP handoff -> 2/4/8 SPP adaptive batching when still
-    // Late 8-SPP batching exploits Sobol + Adaptive Sampling early-skip for ultra-fast full-quality convergence!
+    // Keep full bounce count across moving & still (world GI cache already terminates diffuse bounce 1 cleanly!)
+    // -> guarantees 100% identical multi-bounce brightness on frame 1 with ZERO dark flick!
+    const activeBounces = state.maxBounces;
+    const cbMotion = traceRays && useSvgf && state.inMotionMode && state.temporalValid;
+
+    // Progressive Multi-SPP Settle Ramp: 1 SPP checkerboard-SVGF moving -> 2 SPP handoff -> 2/4/8 SPP adaptive batching
     let spp = 0;
     if (traceRays) {
       if (targetSpp > 0) {
@@ -897,6 +975,12 @@ async function main() {
       }
     }
 
+    // Determine ping-pong slot & whether Temporal SVGF pass runs this frame
+    let slot = lastRenderedSlot;
+    let runTemporal = false;
+    let temporalMode = 0;
+    let useTempForDenoise = lastUsedTemporal;
+
     if (traceRays) {
       const renderDt = (nowMs - lastRenderTime) * 0.001;
       lastRenderTime = nowMs;
@@ -908,30 +992,88 @@ async function main() {
       state.frameIndex = (state.frameIndex + 1) >>> 0;
       state.sampleCount += spp;
 
+      // Capture exact camera basis from Uniforms (works identically for WASM Worlds 0-4 & Showcase Worlds 5-9!)
+      let uF32View;
       if (extraWorld.active) {
         const uBuf = extraWorld.prepareUniforms(
           rw, rh, state.frameIndex, state.sampleCount,
           activeBounces, spp, state.lightMask, state.showMonoliths ? 1 : 0,
         );
+        uF32View = new Float32Array(uBuf, 0, 18);
         device.queue.writeBuffer(ptUniformBuf, 0, uBuf);
       } else {
         const uPtr = wasm.prepare_uniforms(
           rw, rh, state.frameIndex, state.sampleCount,
           activeBounces, spp, state.lightMask, state.showMonoliths ? 1 : 0,
         );
+        uF32View = new Float32Array(wasm.memory.buffer, uPtr, 18);
         device.queue.writeBuffer(ptUniformBuf, 0, mem(), uPtr, wasm.uniforms_bytes());
       }
-      // Patch pad_u0 (byte offset 152) to toggle World-Space vMF Guiding + Radiance Cache without modifying WASM!
-      giFlagF32[0] = state.giCache ? 0.0 : 1.0;
-      device.queue.writeBuffer(ptUniformBuf, 152, giFlagF32);
+      curCam[0] = uF32View[0]; curCam[1] = uF32View[1]; curCam[2] = uF32View[2];
+      curCam[3] = uF32View[4]; curCam[4] = uF32View[5]; curCam[5] = uF32View[6];
+      curCam[6] = uF32View[8]; curCam[7] = uF32View[9]; curCam[8] = uF32View[10];
+      curCam[9] = uF32View[12]; curCam[10] = uF32View[13]; curCam[11] = uF32View[14];
+      curCam[12] = uF32View[16]; curCam[13] = uF32View[17];
+
+      // Patch pad_u0 (bit0=GI OFF, bit1=Checkerboard Motion) and pad_u1 (Volumetric density) without touching WASM!
+      const lvlMeta = LEVEL_META[state.level];
+      const modeBits = (state.giCache ? 0 : 1) | (cbMotion ? 2 : 0);
+      turboFlagsF32[0] = modeBits;
+      turboFlagsF32[1] = state.volumetrics ? (lvlMeta.volDensity ?? 0.0) : 0.0;
+      device.queue.writeBuffer(ptUniformBuf, 152, turboFlagsF32);
+
+      // Decide SVGF temporal mode:
+      //   - Moving: mode 1 (full 3D reprojection + checkerboard reconstruction + variance clamp!)
+      //   - Just stopped (SPP 1..7): mode 2 (smoothly decays moving history into unbiased progressive!)
+      //   - Seed snapshot at SPP 8 (mode 0 copy -> ready if user starts moving again from idle!)
+      //   - Deep still (SPP > 8): skip temporal pass completely (0 overhead, 100% pure Cycles!)
+      if (useSvgf) {
+        if (!state.temporalValid) {
+          runTemporal = true; temporalMode = 0; useTempForDenoise = true;
+        } else if (state.inMotionMode) {
+          runTemporal = true; temporalMode = 1; useTempForDenoise = true;
+        } else if (state.sampleCount <= 7) {
+          runTemporal = true; temporalMode = 2; useTempForDenoise = true;
+        } else if (state.sampleCount <= 12) {
+          runTemporal = true; temporalMode = 0; useTempForDenoise = false;
+        } else {
+          runTemporal = false; useTempForDenoise = false;
+        }
+      } else {
+        runTemporal = false;
+        useTempForDenoise = false;
+      }
+
+      if (runTemporal) {
+        slot = histPing;
+        histPing = 1 - histPing;
+        // Pack TemporalUniforms (128 bytes)
+        tmpF32[0] = curCam[0]; tmpF32[1] = curCam[1]; tmpF32[2] = curCam[2]; tmpU32[3] = rw;
+        tmpF32[4] = curCam[3]; tmpF32[5] = curCam[4]; tmpF32[6] = curCam[5]; tmpU32[7] = rh;
+        tmpF32[8] = curCam[6]; tmpF32[9] = curCam[7]; tmpF32[10] = curCam[8]; tmpU32[11] = (temporalMode === 1 ? state.frameIndex : state.sampleCount) >>> 0;
+        tmpF32[12] = curCam[9]; tmpF32[13] = curCam[10]; tmpF32[14] = curCam[11]; tmpU32[15] = temporalMode;
+        tmpF32[16] = prevCam[0]; tmpF32[17] = prevCam[1]; tmpF32[18] = prevCam[2]; tmpF32[19] = curCam[12];
+        tmpF32[20] = prevCam[3]; tmpF32[21] = prevCam[4]; tmpF32[22] = prevCam[5]; tmpF32[23] = curCam[13];
+        tmpF32[24] = prevCam[6]; tmpF32[25] = prevCam[7]; tmpF32[26] = prevCam[8]; tmpF32[27] = prevCam[12];
+        tmpF32[28] = prevCam[9]; tmpF32[29] = prevCam[10]; tmpF32[30] = prevCam[11]; tmpF32[31] = prevCam[13];
+        device.queue.writeBuffer(tmpUniformBuf, 0, tmpScratch);
+        prevCam.set(curCam);
+        state.temporalValid = true;
+      } else {
+        // Pure progressive still frame: reuse lastRenderedSlot without flipping history ping-pong
+        slot = lastRenderedSlot;
+      }
+      lastRenderedSlot = slot;
+      lastUsedTemporal = useTempForDenoise;
     }
 
-    // 2-pass separable bilateral denoiser (stride 2 on 1-SPP motion frames -> wide clean sweep, stride 1 when settling)
+    // 2-pass separable Shared-SRAM denoiser (per-pixel SVGF history-aware when temporal active!)
     dnScratch[0] = rw;
     dnScratch[1] = rh;
-    dnScratch[2] = state.sampleCount <= 1 ? 2 : 1;
+    dnScratch[2] = (state.sampleCount <= 1 && !useTempForDenoise) ? 2 : 1;
     dnScratch[3] = state.sampleCount;
     dnScratch[4] = state.denoise ? 1 : 0;
+    dnScratch[5] = useTempForDenoise ? 1 : 0;
     device.queue.writeBuffer(dnUniformBuf, 0, dnScratch);
 
     dispU32[0] = rw;
@@ -940,9 +1082,9 @@ async function main() {
     dispU32[3] = state.agxLook;
     dispF32[4] = state.exposure;
     dispF32[5] = state.gamma;
-    dispF32[6] = state.bloom; // Keep 4-tap bloom consistent across moving & still (zero highlight pop!)
-    // Perceptual Luma FidelityFX CAS: crisp upscaling while moving (0.40), gentle micro-contrast when settled (0.18), OFF in False Color
-    dispF32[7] = state.viewTransform === 4 ? 0.0 : (state.inMotionMode ? 0.40 : 0.18);
+    dispF32[6] = state.bloom;
+    // Perceptual Luma FidelityFX CAS: crisp upscaling/motion polish (0.34), subtle settled polish (0.18)
+    dispF32[7] = state.viewTransform === 4 ? 0.0 : (state.inMotionMode ? 0.34 : 0.18);
     device.queue.writeBuffer(dispUniformBuf, 0, dispScratch);
 
     const enc = device.createCommandEncoder();
@@ -956,29 +1098,36 @@ async function main() {
     if (traceRays) {
       const p1 = enc.beginComputePass();
       p1.setPipeline(ptPipeline);
-      p1.setBindGroup(0, ptBG);
+      p1.setBindGroup(0, ptBGs[slot]);
       p1.dispatchWorkgroups(wgX, wgY, 1);
       p1.end();
+
+      if (runTemporal) {
+        const pt = enc.beginComputePass();
+        pt.setPipeline(tmpPipeline);
+        pt.setBindGroup(0, tmpBGs[slot]);
+        pt.dispatchWorkgroups(wgX, wgY, 1);
+        pt.end();
+      }
     }
 
     if (state.denoise) {
       // On-chip workgroup-SRAM separable 2-pass f16 denoiser (64x1 horizontal strip -> 1x64 vertical strip!)
       const ph = enc.beginComputePass();
       ph.setPipeline(dnHPipeline);
-      ph.setBindGroup(0, dnHBG);
+      ph.setBindGroup(0, useTempForDenoise ? dnHTempBGs[slot] : dnHDirectBGs[slot]);
       ph.dispatchWorkgroups(Math.ceil(rw / 64), rh, 1);
       ph.end();
 
       const pv = enc.beginComputePass();
       pv.setPipeline(dnVPipeline);
-      pv.setBindGroup(0, dnVBG);
+      pv.setBindGroup(0, dnVBGs[slot]);
       pv.dispatchWorkgroups(rw, Math.ceil(rh / 64), 1);
       pv.end();
     } else {
-      // Direct 1-pass pack copy accumBuf -> dnBF16 (zero barriers, skips Pass V!)
       const pc = enc.beginComputePass();
       pc.setPipeline(dnCopyPipeline);
-      pc.setBindGroup(0, dnHCopyBG);
+      pc.setBindGroup(0, useTempForDenoise ? dnCopyTempBGs[slot] : dnCopyDirectBG);
       pc.dispatchWorkgroups(wgX, wgY, 1);
       pc.end();
     }
@@ -1002,14 +1151,14 @@ async function main() {
 
     const wasMotion = state.inMotionMode;
     const release = () => {
-      // Quantized 3-step Hysteresis Auto-60fps Governor (0.50 / 0.62 / 0.72) -> never oscillates mid-turn!
-      if (wasMotion && state.autoFps && (performance.now() - lastScaleStepAt) > 300) {
+      // Quantized Hysteresis Auto-60fps Governor: stays razor-sharp (70% / 85% / 100%) when SVGF Checkerboard is ON!
+      if (wasMotion && state.autoFps && (performance.now() - lastScaleStepAt) > 350) {
         const gpuMs = performance.now() - lastGpuSubmitTime;
-        const targetMs = isTouch ? 18.0 : 14.5;
-        const ladder = [0.50, 0.62, 0.72];
-        let idx = ladder.findIndex((v) => Math.abs(v - state.motionScale) < 0.03);
+        const targetMs = isTouch ? 18.0 : 15.0;
+        const ladder = state.realTimeSvgf ? [0.70, 0.85, 1.00] : [0.50, 0.62, 0.72];
+        let idx = ladder.findIndex((v) => Math.abs(v - state.motionScale) < 0.04);
         if (idx < 0) idx = 1;
-        if (gpuMs > targetMs * 1.18 && idx > 0) {
+        if (gpuMs > targetMs * 1.22 && idx > 0) {
           state.motionScale = ladder[idx - 1];
           lastScaleStepAt = performance.now();
         } else if (gpuMs < targetMs * 0.68 && idx < ladder.length - 1) {

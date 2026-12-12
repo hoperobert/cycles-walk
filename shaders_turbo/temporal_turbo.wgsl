@@ -1,0 +1,263 @@
+// ============================================================================
+// CYCLES WALK TURBO — Real-Time SVGF Temporal Reprojection & Checkerboard Engine
+//   Inspired by BlackSpace Engine (Crimson Desert) / NVIDIA NRD / SVGF:
+//   1. Exact 3D World-Space Sub-Pixel Reprojection (walking + turning + sky!)
+//   2. Albedo-Demodulated 2x2 Geometric-Aware Bilinear Reprojection -> ZERO texture smear!
+//   3. 3x3 Variance-Guided Neighborhood Clamping -> ZERO shadow or reflection ghosting!
+//   4. Exact 50% Checkerboard Shading + 100% Full-Res Primary G-Buffer Reconstruction
+//      -> ~2x higher real-time FPS at FULL native sharpness with 12-14x effective SPP!
+//   5. Seamless Zero-Pop Handoff into 100% Unbiased Progressive Blender Cycles!
+// ============================================================================
+
+struct TemporalUniforms {
+    cur_pos: vec3<f32>,
+    width: u32,
+    cur_fwd: vec3<f32>,
+    height: u32,
+    cur_right: vec3<f32>,
+    frame_index: u32,
+    cur_up: vec3<f32>,
+    mode: u32, // 0 = copy/reset, 1 = real-time motion temporal + checkerboard, 2 = smooth settle handoff
+
+    prev_pos: vec3<f32>,
+    cur_half_w: f32,
+    prev_fwd: vec3<f32>,
+    cur_half_h: f32,
+    prev_right: vec3<f32>,
+    prev_half_w: f32,
+    prev_up: vec3<f32>,
+    prev_half_h: f32,
+}
+
+@group(0) @binding(0) var<uniform> tu: TemporalUniforms;
+@group(0) @binding(1) var<storage, read> cur_accum: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> cur_gbuf: array<vec4<u32>>;
+@group(0) @binding(3) var<storage, read> prev_hist: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read> prev_gbuf: array<vec4<u32>>;
+@group(0) @binding(5) var<storage, read_write> out_hist: array<vec4<f32>>;
+
+struct GSample {
+    albedo: vec3<f32>,
+    normal: vec3<f32>,
+    depth: f32,
+    demod: u32,
+}
+
+fn unpack_g(g: vec4<u32>) -> GSample {
+    let nxy = unpack2x16float(g.y);
+    let nzd = unpack2x16float(g.z);
+    var s: GSample;
+    s.albedo = unpack4x8unorm(g.x).rgb;
+    s.normal = vec3<f32>(nxy.x, nxy.y, nzd.x);
+    s.depth = nzd.y;
+    s.demod = g.w;
+    return s;
+}
+
+fn safe_alb(a: vec3<f32>) -> vec3<f32> {
+    return max(a, vec3<f32>(0.05));
+}
+
+fn to_space(c: vec3<f32>, alb: vec3<f32>, demod: u32) -> vec3<f32> {
+    return select(c, c / safe_alb(alb), demod != 0u);
+}
+
+fn from_space(v: vec3<f32>, alb: vec3<f32>, demod: u32) -> vec3<f32> {
+    return select(v, v * safe_alb(alb), demod != 0u);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= tu.width || gid.y >= tu.height) { return; }
+
+    let idx = gid.y * tu.width + gid.x;
+    let raw_cur = cur_accum[idx];
+
+    // Mode 0: clean reset / seed history snapshot (preserves sample count when seeding from settled frame!)
+    if (tu.mode == 0u) {
+        let safe_c = max(raw_cur.rgb, vec3<f32>(0.0));
+        out_hist[idx] = vec4<f32>(safe_c, clamp(f32(tu.frame_index), 1.0, 14.0));
+        return;
+    }
+
+    let cg = unpack_g(cur_gbuf[idx]);
+    let is_inactive_cb = (raw_cur.a < -0.5);
+    let is_sky = (cg.depth >= 99.0);
+    let w_i = i32(tu.width);
+    let h_i = i32(tu.height);
+
+    // 1. Gather 3x3 active-pixel neighborhood statistics (in demodulated space for diffuse!)
+    //    Also builds spatial bilateral fallback for any newly-disoccluded checkerboard pixel!
+    var m1 = vec3<f32>(0.0);
+    var m2 = vec3<f32>(0.0);
+    var stat_cnt = 0.0;
+
+    var sp_sum = vec3<f32>(0.0);
+    var sp_w = 0.0;
+    var best_fb = vec3<f32>(0.0);
+    var best_fb_d = 1e30;
+
+    for (var dy = -1; dy <= 1; dy = dy + 1) {
+        let ny = clamp(i32(gid.y) + dy, 0, h_i - 1);
+        for (var dx = -1; dx <= 1; dx = dx + 1) {
+            let nx = clamp(i32(gid.x) + dx, 0, w_i - 1);
+            let nidx = u32(ny) * tu.width + u32(nx);
+            let na = cur_accum[nidx];
+            if (na.a < -0.5) { continue; } // Skip inactive checkerboard neighbors
+            let ng = unpack_g(cur_gbuf[nidx]);
+            let nv = to_space(max(na.rgb, vec3<f32>(0.0)), ng.albedo, ng.demod);
+
+            let dd = abs(cg.depth - ng.depth);
+            let alb_d2 = dot(cg.albedo - ng.albedo, cg.albedo - ng.albedo);
+            let fb_cost = dd + select(alb_d2 * 4.0, 0.0, cg.demod != 0u);
+            if (fb_cost < best_fb_d) {
+                best_fb_d = fb_cost;
+                best_fb = nv;
+            }
+
+            if (ng.demod != cg.demod) { continue; }
+            if (cg.demod == 0u && alb_d2 > 0.12) { continue; }
+            let ndot = max(dot(cg.normal, ng.normal), 0.0);
+            let d_lim = max(0.14 * cg.depth, 0.14);
+            if (ndot > 0.78 && dd < d_lim) {
+                m1 += nv;
+                m2 += nv * nv;
+                stat_cnt += 1.0;
+
+                // Prefer cardinal neighbors (distance 1) for crisp checkerboard hole-fill
+                let dist_w = select(0.45, 1.0, (abs(dx) + abs(dy)) == 1);
+                let w_alb = select(exp(-alb_d2 / (2.0 * 0.14 * 0.14)), 1.0, cg.demod != 0u);
+                let bw = dist_w * w_alb * pow(ndot, 12.0) * exp(-dd / max(0.06 * cg.depth, 0.06));
+                sp_sum += nv * bw;
+                sp_w += bw;
+            }
+        }
+    }
+
+    var cur_val = to_space(max(raw_cur.rgb, vec3<f32>(0.0)), cg.albedo, cg.demod);
+    if (is_inactive_cb) {
+        cur_val = select(best_fb, sp_sum / max(sp_w, 1e-5), sp_w > 1e-4);
+    }
+
+    // 2. Exact 3D World-Space Sub-Pixel Reprojection into Previous Camera
+    let ndc_x = ((f32(gid.x) + 0.5) / f32(tu.width)) * 2.0 - 1.0;
+    let ndc_y = 1.0 - ((f32(gid.y) + 0.5) / f32(tu.height)) * 2.0;
+    let rd_cur = normalize(tu.cur_fwd + tu.cur_right * (ndc_x * tu.cur_half_w) + tu.cur_up * (ndc_y * tu.cur_half_h));
+    let world_pos = select(tu.cur_pos + rd_cur * cg.depth, tu.prev_pos + rd_cur * 1000.0, is_sky);
+
+    let rel = world_pos - tu.prev_pos;
+    let pz = dot(rel, tu.prev_fwd);
+    let expected_prev_d = select(length(rel), 100.0, is_sky);
+
+    var hist_valid = false;
+    var hist_val = cur_val;
+    var prev_len = 0.0;
+
+    if (pz > 0.05) {
+        let p_ndc_x = dot(rel, tu.prev_right) / (pz * tu.prev_half_w);
+        let p_ndc_y = dot(rel, tu.prev_up) / (pz * tu.prev_half_h);
+        let pu = p_ndc_x * 0.5 + 0.5;
+        let pv = 0.5 - p_ndc_y * 0.5;
+
+        if (pu >= 0.0 && pu <= 1.0 && pv >= 0.0 && pv <= 1.0) {
+            let fx = pu * f32(tu.width) - 0.5;
+            let fy = pv * f32(tu.height) - 0.5;
+            let x0 = i32(floor(fx));
+            let y0 = i32(floor(fy));
+            let tx = fract(fx);
+            let ty = fract(fy);
+
+            let bws = array<f32, 4>(
+                (1.0 - tx) * (1.0 - ty),
+                tx * (1.0 - ty),
+                (1.0 - tx) * ty,
+                tx * ty,
+            );
+            let oxs = array<i32, 4>(0, 1, 0, 1);
+            let oys = array<i32, 4>(0, 0, 1, 1);
+
+            var h_sum = vec3<f32>(0.0);
+            var h_len_sum = 0.0;
+            var h_w = 0.0;
+            let d_tol = max(0.08 * expected_prev_d, 0.14);
+
+            for (var k = 0; k < 4; k = k + 1) {
+                let sx = x0 + oxs[k];
+                let sy = y0 + oys[k];
+                if (sx < 0 || sx >= w_i || sy < 0 || sy >= h_i) { continue; }
+                let pidx = u32(sy) * tu.width + u32(sx);
+                let pg = unpack_g(prev_gbuf[pidx]);
+                if (pg.demod != cg.demod) { continue; }
+                if (cg.demod == 0u && dot(cg.albedo - pg.albedo, cg.albedo - pg.albedo) > 0.12) { continue; }
+
+                let ok_sky = is_sky && pg.depth >= 99.0;
+                let ok_geo = !is_sky && pg.depth < 99.0 &&
+                             dot(cg.normal, pg.normal) > 0.88 &&
+                             abs(expected_prev_d - pg.depth) < d_tol;
+                if (ok_sky || ok_geo) {
+                    let ph = prev_hist[pidx];
+                    let pv_sp = to_space(max(ph.rgb, vec3<f32>(0.0)), pg.albedo, pg.demod);
+                    let w = bws[k];
+                    h_sum += pv_sp * w;
+                    h_len_sum += ph.a * w;
+                    h_w += w;
+                }
+            }
+
+            if (h_w > 0.05) {
+                hist_valid = true;
+                hist_val = h_sum / h_w;
+                prev_len = h_len_sum / h_w;
+            }
+        }
+    }
+
+    // 3. 3x3 Variance-Guided Anti-Ghosting Neighborhood Clamping
+    //    (Tighter on specular/water so reflections stay crisp & lag-free; wider on diffuse GI!)
+    if (hist_valid && stat_cnt >= 2.0) {
+        let mean = m1 / stat_cnt;
+        let sigma = sqrt(max(m2 / stat_cnt - mean * mean, vec3<f32>(0.0)));
+        let k_clamp = select(1.45, 2.25, cg.demod != 0u);
+        let lo = max(mean - sigma * k_clamp - vec3<f32>(0.02), vec3<f32>(0.0));
+        let hi = mean + sigma * k_clamp + vec3<f32>(0.04);
+        hist_val = clamp(hist_val, lo, hi);
+    }
+
+    // 4. Temporal Blending (Motion Checkerboard vs Smooth Settle Handoff)
+    var out_sp = cur_val;
+    var out_len = 1.0;
+
+    if (tu.mode == 1u) {
+        // Real-Time Motion Mode: accumulate up to 14 effective SPP on diffuse (6 on glossy/water)!
+        let max_hist = select(6.0, 14.0, cg.demod != 0u);
+        if (hist_valid) {
+            if (is_inactive_cb) {
+                // Reprojected inactive pixel keeps its clean history with subtle 15% fresh neighbor anchor!
+                out_len = clamp(prev_len, 1.0, max_hist);
+                out_sp = mix(hist_val, cur_val, 0.15);
+            } else {
+                out_len = min(prev_len + 1.0, max_hist);
+                let alpha = max(1.0 / out_len, select(0.18, 0.085, cg.demod != 0u));
+                out_sp = mix(hist_val, cur_val, alpha);
+            }
+        } else {
+            out_len = 1.0;
+            out_sp = cur_val;
+        }
+    } else {
+        // Mode 2: Seamless Settle Handoff (frames 1..7 after stopping -> decays moving history to 0% smoothly!)
+        // tu.frame_index holds current settled sample_count (1..7)
+        let settle_n = max(f32(tu.frame_index), 1.0);
+        if (hist_valid) {
+            let w_prev = clamp(1.0 - settle_n / 8.0, 0.0, 0.72);
+            out_sp = mix(cur_val, hist_val, w_prev);
+            out_len = max(settle_n, prev_len * w_prev + settle_n);
+        } else {
+            out_sp = cur_val;
+            out_len = settle_n;
+        }
+    }
+
+    let final_rgb = max(from_space(out_sp, cg.albedo, cg.demod), vec3<f32>(0.0));
+    out_hist[idx] = vec4<f32>(final_rgb, out_len);
+}

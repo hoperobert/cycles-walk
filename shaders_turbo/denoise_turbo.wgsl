@@ -14,7 +14,7 @@ struct DenoiseParams {
     stride: u32,
     sample_count: u32,
     enabled: u32,
-    pad0: u32,
+    use_temporal_len: u32, // 1u = accum_src.a holds per-pixel SVGF temporal history length (1..14)!
     pad1: u32,
     pad2: u32,
 }
@@ -25,25 +25,25 @@ struct DenoiseParams {
 @group(0) @binding(3) var<storage, read_write> dst_f16: array<vec2<u32>>;
 @group(0) @binding(4) var<storage, read> src_f16: array<vec2<u32>>;
 
-// On-chip GPU Shared SRAM (~3.5 KB per 64-thread strip — well within WebGPU 16 KB minimum!)
+// On-chip GPU Shared SRAM (~3.8 KB per 64-thread strip — well within WebGPU 16 KB minimum!)
 var<workgroup> sh_v: array<vec3<f32>, 72>;  // radiance or demodulated lighting
 var<workgroup> sh_n: array<vec3<f32>, 72>;  // surface normal
 var<workgroup> sh_a: array<vec3<f32>, 72>;  // surface albedo
-var<workgroup> sh_dm: array<vec2<f32>, 72>; // (depth, demod_flag)
+var<workgroup> sh_dm: array<vec3<f32>, 72>; // (depth, demod_flag, eff_spp)
 
 fn luma(c: vec3<f32>) -> f32 {
     return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
 }
 
-fn pack_hdr(c: vec3<f32>) -> vec2<u32> {
+fn pack_hdr(c: vec3<f32>, eff_spp: f32) -> vec2<u32> {
     let cl = clamp(c, vec3<f32>(0.0), vec3<f32>(65000.0));
-    return vec2<u32>(pack2x16float(cl.xy), pack2x16float(vec2<f32>(cl.z, 1.0)));
+    return vec2<u32>(pack2x16float(cl.xy), pack2x16float(vec2<f32>(cl.z, clamp(eff_spp, 1.0, 512.0))));
 }
 
-fn unpack_hdr(p: vec2<u32>) -> vec3<f32> {
+fn unpack_hdr(p: vec2<u32>) -> vec4<f32> {
     let xy = unpack2x16float(p.x);
     let zw = unpack2x16float(p.y);
-    return vec3<f32>(xy.x, xy.y, zw.x);
+    return vec4<f32>(xy.x, xy.y, zw.x, max(zw.y, 1.0));
 }
 
 fn safe_albedo(a: vec3<f32>) -> vec3<f32> {
@@ -55,12 +55,13 @@ fn load_into_shared_f32(slot: u32, idx: u32) {
     let alb = unpack4x8unorm(g.x).rgb;
     let nxy = unpack2x16float(g.y);
     let nzd = unpack2x16float(g.z);
-    let raw_c = accum_src[idx].rgb;
+    let src = accum_src[idx];
     let is_d = g.w != 0u;
-    sh_v[slot] = select(raw_c, raw_c / safe_albedo(alb), is_d);
+    let eff_spp = select(max(f32(params.sample_count), 1.0), clamp(src.a, 1.0, 512.0), params.use_temporal_len != 0u);
+    sh_v[slot] = select(src.rgb, src.rgb / safe_albedo(alb), is_d);
     sh_n[slot] = vec3<f32>(nxy.x, nxy.y, nzd.x);
     sh_a[slot] = alb;
-    sh_dm[slot] = vec2<f32>(nzd.y, select(0.0, 1.0, is_d));
+    sh_dm[slot] = vec3<f32>(nzd.y, select(0.0, 1.0, is_d), eff_spp);
 }
 
 fn load_into_shared_f16(slot: u32, idx: u32) {
@@ -68,10 +69,11 @@ fn load_into_shared_f16(slot: u32, idx: u32) {
     let alb = unpack4x8unorm(g.x).rgb;
     let nxy = unpack2x16float(g.y);
     let nzd = unpack2x16float(g.z);
-    sh_v[slot] = unpack_hdr(src_f16[idx]);
+    let v4 = unpack_hdr(src_f16[idx]);
+    sh_v[slot] = v4.rgb;
     sh_n[slot] = vec3<f32>(nxy.x, nxy.y, nzd.x);
     sh_a[slot] = alb;
-    sh_dm[slot] = vec2<f32>(nzd.y, select(0.0, 1.0, g.w != 0u));
+    sh_dm[slot] = vec3<f32>(nzd.y, select(0.0, 1.0, g.w != 0u), v4.a);
 }
 
 fn edge_weight_sh(c_n: vec3<f32>, c_a: vec3<f32>, c_d: f32, c_demod: f32, c_l: f32, s_slot: u32, sigma_c: f32, sigma_d: f32) -> f32 {
@@ -98,7 +100,7 @@ fn edge_weight_sh(c_n: vec3<f32>, c_a: vec3<f32>, c_d: f32, c_demod: f32, c_l: f
 fn pass_copy(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gid.x >= params.width || gid.y >= params.height) { return; }
     let idx = gid.y * params.width + gid.x;
-    dst_f16[idx] = pack_hdr(accum_src[idx].rgb);
+    dst_f16[idx] = pack_hdr(accum_src[idx].rgb, 1.0);
 }
 
 // --- PASS 0: Horizontal 64-Pixel Workgroup-SRAM Strip Bilateral + Integrated Outlier Clamp ---
@@ -132,14 +134,15 @@ fn pass_h(
     let c_dm = sh_dm[c_slot];
     let c_d = c_dm.x;
     let c_demod = c_dm.y;
-
-    let spp_f = max(f32(params.sample_count), 1.0);
+    let spp_f = max(c_dm.z, 1.0);
     let t_settle = clamp((spp_f - 1.0) / 9.0, 0.0, 1.0);
     let offs = array<i32, 7>(-4, -2, -1, 0, 1, 2, 4);
     let kw_wide = array<f32, 7>(0.09, 0.14, 0.18, 0.18, 0.18, 0.14, 0.09);
     let kw_tight = array<f32, 7>(0.03, 0.10, 0.22, 0.30, 0.22, 0.10, 0.03);
 
-    // 100% on-chip SRAM variance outlier clamp!
+    // 100% on-chip SRAM energy-preserving firefly clamp:
+    // On eff_spp <= 2.5 (e.g. frame 1), 1-SPP Monte Carlo light paths are right-skewed (many 0s + bright hits),
+    // so only clamp genuine >4.5-sigma fireflies — NEVER chop legitimate bounce energy (eliminates frame-1 dark flick!)
     var m1 = vec3<f32>(0.0);
     var m2 = vec3<f32>(0.0);
     var cnt = 0.0;
@@ -156,9 +159,15 @@ fn pass_h(
     }
     if (cnt >= 2.0) {
         let mean = m1 / cnt;
-        let k_sig = mix(1.40, 1.75, t_settle);
-        let sigma = sqrt(max(m2 / cnt - mean * mean, vec3<f32>(0.0))) * k_sig + vec3<f32>(0.03);
-        center_val = clamp(center_val, max(mean - sigma, vec3<f32>(0.0)), mean + sigma);
+        let std_v = sqrt(max(m2 / cnt - mean * mean, vec3<f32>(0.0)));
+        if (spp_f <= 2.5) {
+            let ff_hi = max(mean * 3.5 + std_v * 3.0, mean + std_v * 4.5) + vec3<f32>(0.25);
+            center_val = min(center_val, ff_hi);
+        } else {
+            let k_sig = mix(2.2, 1.85, t_settle);
+            let sigma = std_v * k_sig + vec3<f32>(0.04);
+            center_val = clamp(center_val, max(mean - sigma, vec3<f32>(0.0)), mean + sigma);
+        }
     }
 
     let sigma_c = select(2.1 / sqrt(spp_f) + 0.18, 3.2 / pow(spp_f, 0.45) + 0.22, c_demod > 0.5);
@@ -179,7 +188,7 @@ fn pass_h(
         sum_w += w;
     }
 
-    dst_f16[row_off + gid.x] = pack_hdr(sum_c / max(sum_w, 1e-5));
+    dst_f16[row_off + gid.x] = pack_hdr(sum_c / max(sum_w, 1e-5), spp_f);
 }
 
 // --- PASS 1: Vertical 64-Pixel Workgroup-SRAM Strip Bilateral + Crisp Albedo Remodulation! ---
@@ -211,8 +220,7 @@ fn pass_v(
     let c_dm = sh_dm[c_slot];
     let c_d = c_dm.x;
     let c_demod = c_dm.y;
-
-    let spp_f = max(f32(params.sample_count), 1.0);
+    let spp_f = max(c_dm.z, 1.0);
     let t_settle = clamp((spp_f - 1.0) / 9.0, 0.0, 1.0);
     let offs = array<i32, 7>(-4, -2, -1, 0, 1, 2, 4);
     let kw_wide = array<f32, 7>(0.09, 0.14, 0.18, 0.18, 0.18, 0.14, 0.09);
@@ -239,5 +247,5 @@ fn pass_v(
     if (c_demod > 0.5) {
         out_c *= safe_albedo(c_a);
     }
-    dst_f16[gid.y * params.width + gid.x] = pack_hdr(out_c);
+    dst_f16[gid.y * params.width + gid.x] = pack_hdr(out_c, spp_f);
 }
