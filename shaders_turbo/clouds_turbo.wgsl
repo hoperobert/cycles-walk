@@ -73,6 +73,22 @@ struct WaterUniforms {
 @group(0) @binding(0) var<uniform> u: Uniforms;
 @group(0) @binding(1) var<uniform> wu: WaterUniforms;
 @group(0) @binding(2) var cloud_out: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(3) var<storage, read> prev_gbuf: array<vec4<u32>>;
+
+fn gbuf_has_sky_near(px: i32, py: i32, halo: i32) -> bool {
+    let w_i = i32(u.width);
+    let h_i = i32(u.height);
+    if (w_i <= 0 || h_i <= 0) { return true; }
+    let ox = array<i32, 5>(0, -halo, halo, 0, 0);
+    let oy = array<i32, 5>(0, 0, 0, -halo, halo);
+    for (var k = 0; k < 5; k = k + 1) {
+        let sx = u32(clamp(px + ox[k], 0, w_i - 1));
+        let sy = u32(clamp(py + oy[k], 0, h_i - 1));
+        let dep = unpack2x16float(prev_gbuf[sy * u.width + sx].z).y;
+        if (dep >= 95.0) { return true; }
+    }
+    return false;
+}
 
 fn hash3(p: vec3<f32>) -> f32 {
     var q = fract(p * vec3<f32>(0.1031, 0.1030, 0.0973));
@@ -162,7 +178,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     var cloud_trans = 1.0;
-    if (wu.cloud_coverage > 0.01 && rd.y > 0.012) {
+    // Screen-space G-buffer sky-mask culling: skips 16-step volumetric cloud march behind solid buildings/ceilings!
+    var need_clouds = wu.cloud_coverage > 0.01 && rd.y > 0.012;
+    if (need_clouds && wu.pad_w1.x > 0.5) {
+        let fpx = i32(((f32(gid.x) + 0.5) / f32(dims.x)) * f32(u.width));
+        let fpy = i32(((f32(gid.y) + 0.5) / f32(dims.y)) * f32(u.height));
+        let halo = i32(max(wu.pad_w1.y, 2.0));
+        need_clouds = gbuf_has_sky_near(fpx, fpy, halo);
+    }
+    if (need_clouds) {
         let r_e = 6371.0;
         let b_y = max(rd.y, 0.022);
         let t0 = sqrt(r_e * r_e * b_y * b_y + 2.0 * r_e * CLOUD_BOT_KM) - r_e * b_y;

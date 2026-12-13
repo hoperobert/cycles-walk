@@ -357,8 +357,11 @@ fn cache_lookup_jittered(pos: vec3<f32>, ng: vec3<f32>, min_samples: u32, allow_
 fn cache_deposit_rad_hier(slot: u32, slot_c: u32, rad_in: vec3<f32>) {
     if (slot == 0xFFFFFFFFu || any(rad_in != rad_in)) { return; }
     let base = slot * CACHE_STRIDE;
-    if (atomicLoad(&cache_buf[base + 4u]) >= CACHE_MAX_SAMPLES) { return; }
-    let safe_r = clamp(rad_in, vec3<f32>(0.0), vec3<f32>(12.0));
+    let cur_cnt = atomicLoad(&cache_buf[base + 4u]);
+    if (cur_cnt >= CACHE_MAX_SAMPLES) { return; }
+    // Progressive anti-firefly deposit cap: prevents single noisy spikes from creating bright voxel blotches on Frame 1!
+    let dep_cap = mix(3.5, 12.0, clamp(f32(cur_cnt) / 24.0, 0.0, 1.0));
+    let safe_r = clamp(rad_in, vec3<f32>(0.0), vec3<f32>(dep_cap));
     let rx = u32(safe_r.x * CACHE_FP + 0.5);
     let ry = u32(safe_r.y * CACHE_FP + 0.5);
     let rz = u32(safe_r.z * CACHE_FP + 0.5);
@@ -830,7 +833,7 @@ fn eval_procedural_surface(mat: Material, pos: vec3<f32>, ng: vec3<f32>, bounce:
         let dx = min(lx, bw - lx);
         let dy = min(ly, bh - ly);
         let mortar = smoothstep(0.008, 0.020, dx) * smoothstep(0.008, 0.020, dy);
-        let rock_n = fast_fbm2(pos * 1.9 + vec3<f32>(h * 4.0));
+        let rock_n = fast_fbm2_2d(uv * 1.9 + vec2<f32>(h * 4.0, h * 2.3));
         let damp_low = 1.0 - smoothstep(0.0, 1.35, pos.y);
         let moss_mask = clamp((rock_n - 0.52) * 2.0 * (0.35 + damp_low * 0.85), 0.0, 0.50);
         var stone_col = mat.base_color * mix(0.76, 1.22, h) * mix(0.78, 1.18, rock_n);
@@ -865,7 +868,12 @@ fn eval_procedural_surface(mat: Material, pos: vec3<f32>, ng: vec3<f32>, bounce:
     }
 
     if (pt == 15u) {
-        // Honed Roman Travertine / Stratified Warm Limestone Blocks
+        // Honed Roman Travertine / Stratified Warm Limestone Blocks (fast bounce-1 LOD + 2D strata noise!)
+        if (bounce >= 1u) {
+            out.base_color = mat.base_color * 0.96;
+            out.roughness = clamp(mat.roughness + 0.04, 0.14, 0.90);
+            return out;
+        }
         let bw = 1.20;
         let bh = 0.60;
         let row = floor(uv.y / bh);
@@ -876,8 +884,8 @@ fn eval_procedural_surface(mat: Material, pos: vec3<f32>, ng: vec3<f32>, bounce:
         let ly = fract(uv.y / bh) * bh;
         let h = vhash2(vec2<i32>(i32(col), i32(row)));
         let seam = smoothstep(0.004, 0.011, min(lx, bw - lx)) * smoothstep(0.004, 0.011, min(ly, bh - ly));
-        let strata = fast_fbm2(vec3<f32>(pos.x * 0.85, pos.y * 5.2, pos.z * 0.85) + vec3<f32>(h * 2.4));
-        let pore = smoothstep(0.70, 0.86, fast_noise3(vec3<f32>(pos.x * 7.0, pos.y * 22.0, pos.z * 7.0)));
+        let strata = fast_fbm2_2d(vec2<f32>(uv.x * 0.85, uv.y * 5.2) + vec2<f32>(h * 2.4, h * 1.1));
+        let pore = smoothstep(0.70, 0.86, fast_noise2(vec2<f32>(uv.x * 7.0, uv.y * 22.0)));
         let tone = mix(0.92, 1.08, h) * mix(0.84, 1.12, strata) * mix(1.0, 0.68, pore * 0.55) * mix(0.52, 1.0, seam);
         out.base_color = mat.base_color * tone;
         out.roughness = clamp(mat.roughness + (1.0 - strata) * 0.14 + pore * 0.25 + (1.0 - seam) * 0.30, 0.12, 0.92);
@@ -885,7 +893,13 @@ fn eval_procedural_surface(mat: Material, pos: vec3<f32>, ng: vec3<f32>, bounce:
     }
 
     if (pt == 16u) {
-        // Dark Volcanic Basalt & Wet Bathhouse Slate (waterline moisture sheen below y=0.85)
+        // Dark Volcanic Basalt & Wet Bathhouse Slate (fast bounce-1 LOD + 2D noise + skip puddle noise on vertical walls!)
+        if (bounce >= 1u) {
+            let wet1 = 1.0 - smoothstep(0.15, 0.95, pos.y);
+            out.base_color = mat.base_color * mix(0.92, 0.66, wet1 * 0.65);
+            out.roughness = mix(mat.roughness, 0.09, wet1 * 0.65);
+            return out;
+        }
         let bw = 0.95;
         let bh = 0.42;
         let row = floor(uv.y / bh);
@@ -898,9 +912,12 @@ fn eval_procedural_surface(mat: Material, pos: vec3<f32>, ng: vec3<f32>, bounce:
         let dx = min(lx, bw - lx);
         let dy = min(ly, bh - ly);
         let joint = smoothstep(0.005, 0.014, dx) * smoothstep(0.005, 0.014, dy);
-        let grain = fast_fbm2(pos * 1.45 + vec3<f32>(h * 3.5));
+        let grain = fast_fbm2_2d(uv * 1.45 + vec2<f32>(h * 3.5, h * 1.7));
         let wet = 1.0 - smoothstep(0.15, 0.95, pos.y);
-        let puddle = smoothstep(0.52, 0.68, fast_fbm2_2d(pos.xz * 0.55 + vec2<f32>(4.2, 1.9))) * select(0.0, 1.0, abs(ng.y) > 0.7);
+        var puddle = 0.0;
+        if (abs(ng.y) > 0.7) {
+            puddle = smoothstep(0.52, 0.68, fast_fbm2_2d(pos.xz * 0.55 + vec2<f32>(4.2, 1.9)));
+        }
         let wetness = clamp(max(wet * 0.75, puddle), 0.0, 1.0);
         var col_s = mat.base_color * mix(0.80, 1.20, h) * mix(0.82, 1.14, grain) * mix(0.38, 1.0, joint);
         col_s *= mix(1.0, 0.66, wetness);
@@ -914,15 +931,20 @@ fn eval_procedural_surface(mat: Material, pos: vec3<f32>, ng: vec3<f32>, bounce:
     }
 
     if (pt == 17u) {
-        // Architectural Honed Terrazzo (Museum Stone Floor w/ Aggregate Chips & Brass Divider Strips)
+        // Architectural Honed Terrazzo (Museum & Orrery Floor: fast bounce-1 LOD + 2x faster 2D chip noise!)
+        if (bounce >= 1u) {
+            out.base_color = mat.base_color;
+            out.roughness = clamp(mat.roughness, 0.10, 0.35);
+            return out;
+        }
         let tile = 2.00;
         let local = fract(uv / tile) * tile;
         let dx = min(local.x, tile - local.x);
         let dy = min(local.y, tile - local.y);
         let brass_strip = 1.0 - smoothstep(0.003, 0.006, min(dx, dy));
-        let chip_n = fast_noise3(pos * 28.0);
-        let chip_n2 = fast_noise3(pos * 13.0 + vec3<f32>(7.1, 2.3, 4.9));
-        let macro_n = fast_fbm2(pos * 0.50);
+        let chip_n = fast_noise2(uv * 28.0);
+        let chip_n2 = fast_noise2(uv * 13.0 + vec2<f32>(7.1, 4.9));
+        let macro_n = fast_fbm2_2d(uv * 0.50);
         var base = mat.base_color * mix(0.92, 1.07, macro_n);
         if (chip_n > 0.78) { base *= 0.62; }
         else if (chip_n < 0.16) { base = mix(base, vec3<f32>(0.92, 0.89, 0.84), 0.55); }
@@ -1057,6 +1079,7 @@ fn trace_scene(ro: vec3<f32>, rd: vec3<f32>, max_dist: f32) -> Hit {
             let oc = ro - sph.center;
             let b = dot(oc, rd);
             let c = dot(oc, oc) - sph.radius * sph.radius;
+            if (b > 0.0 && c > 0.0) { continue; }
             let disc = b * b - c;
             if (disc > 0.0) {
                 let sq = sqrt(disc);
@@ -1175,6 +1198,7 @@ fn trace_occluded(ro: vec3<f32>, rd: vec3<f32>, max_dist: f32) -> bool {
             let oc = ro - sph.center;
             let b = dot(oc, rd);
             let c = dot(oc, oc) - sph.radius * sph.radius;
+            if (b > 0.0 && c > 0.0) { continue; }
             let disc = b * b - c;
             if (disc > 0.0) {
                 let sq = sqrt(disc);
@@ -2658,7 +2682,7 @@ fn main(
                     let fast_gi = cb_motion || (anneal_b1 > 0.01) || (water_dyn && rain_live);
                     let p_cache_b1 = select(0.94 * anneal_b1, 0.94, cb_motion || (water_dyn && rain_live));
                     if (fast_gi && !prev_was_specular && hit.t >= 0.60 && rand_f32(&seed) < p_cache_b1) {
-                        let cq = cache_lookup_jittered(hit.pos, hit.ng, 8u, false, &seed);
+                        let cq = cache_lookup_jittered(hit.pos, hit.ng, select(8u, 4u, cb_motion), false, &seed);
                         if (cq.found) {
                             rad += throughput * cq.rad;
                             if (guide_recording) { guide_rad += guide_tp * cq.rad; }

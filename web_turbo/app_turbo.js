@@ -4,7 +4,7 @@
 // paired with Online GPU vMF Path Guiding, World-Space GI Cache, Sobol-Burley QMC,
 // Multiscatter GGX, packed f16/u8 G-Buffer & HDR buffers, 2-pass separable denoiser, & FidelityFX CAS!
 
-import { TURBO_EXTRA_LEVELS, TurboExtraWorldController } from './scenes_turbo.js?v=33';
+import { TURBO_EXTRA_LEVELS, TurboExtraWorldController } from './scenes_turbo.js?v=34';
 
 const VIEW_NAMES = [
   'AgX (Blender 5.3)',
@@ -258,7 +258,7 @@ async function main() {
 
   // 3. Compile TURBO WGSL shaders (PathTrace + SVGF Temporal Reprojection + On-Chip SRAM Denoise + OCIO Display)
   setStatus('Compiling Turbo SVGF-RT + vMF + f16 WGSL pipelines...');
-  const SHADER_VER = 'v=33';
+  const SHADER_VER = 'v=34';
   const [ptWgsl, tmpWgsl, dnWgsl, dispWgsl, waterWgsl, cloudWgsl] = await Promise.all([
     loadText(`../shaders_turbo/pathtrace_turbo.wgsl?${SHADER_VER}`),
     loadText(`../shaders_turbo/temporal_turbo.wgsl?${SHADER_VER}`),
@@ -568,7 +568,7 @@ async function main() {
   // Packed Turbo + SVGF Ping-Pong Temporal Buffers:
   //   accumBuf (16B) + 2x gBuf (32B) + 2x histBuf (32B) + 2x f16 Denoise (16B)
   let accumBuf, gBufs = [null, null], histBufs = [null, null], dnAF16Buf, dnBF16Buf;
-  let cloudTex = null, cloudView = null, cloudBG = null, cloudW = 64, cloudH = 64;
+  let cloudTex = null, cloudView = null, cloudBGs = [null, null], cloudW = 64, cloudH = 64;
   let ptBGs = [null, null], tmpBGs = [null, null];
   let dnHDirectBGs = [null, null], dnHTempBGs = [null, null];
   let dnCopyDirectBG = null, dnCopyTempBGs = [null, null];
@@ -671,14 +671,17 @@ async function main() {
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING,
     });
     cloudView = cloudTex.createView();
-    cloudBG = device.createBindGroup({
-      layout: cloudPipeline.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: { buffer: ptUniformBuf } },
-        { binding: 1, resource: { buffer: waterUniBuf } },
-        { binding: 2, resource: cloudView },
-      ],
-    });
+    for (let p = 0; p < 2; p++) {
+      cloudBGs[p] = device.createBindGroup({
+        layout: cloudPipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: ptUniformBuf } },
+          { binding: 1, resource: { buffer: waterUniBuf } },
+          { binding: 2, resource: cloudView },
+          { binding: 3, resource: { buffer: gBufs[1 - p] } },
+        ],
+      });
+    }
     weather.cloudsDirty = true;
 
     rebuildPtBG();
@@ -888,6 +891,8 @@ async function main() {
     syncWasmParams();
     syncLevelUI();
     state.inMotionMode = false;
+    lastGpuFrameMs = 16;
+    releaseCooldownMs = 45;
     applyFogPreset(lvl);
     syncWaterForLevel(lvl);
     if (lvl === 1) {
@@ -1357,6 +1362,7 @@ async function main() {
 
     // Determine ping-pong slot & whether Temporal SVGF pass runs this frame
     let slot = lastRenderedSlot;
+    let cloudBgIdx = lastRenderedSlot;
     let runTemporal = false;
     let temporalMode = 0;
     let useTempForDenoise = lastUsedTemporal;
@@ -1412,7 +1418,13 @@ async function main() {
       } else {
         envScratch[24] = 0.0; envScratch[25] = 0.0; envScratch[26] = 0.0; envScratch[27] = 0.0;
       }
-      device.queue.writeBuffer(waterUniBuf, 96, envScratch.subarray(24, 28));
+      // Screen-space G-buffer sky-mask culling control in wu.pad_w1 (bytes 112..127)
+      const fastTurn = (Math.abs(envScratch[24]) + Math.abs(envScratch[25])) >= 0.08;
+      envScratch[28] = (state.temporalValid && !weather.cloudsDirty && !fastTurn) ? 1.0 : 0.0;
+      envScratch[29] = state.inMotionMode ? 12.0 : 2.0;
+      envScratch[30] = 0.0;
+      envScratch[31] = 0.0;
+      device.queue.writeBuffer(waterUniBuf, 96, envScratch.subarray(24, 32));
 
       // Decide SVGF temporal mode FIRST so pathtrace_turbo knows when gBufs[0/1] are ping-ponging (bit4=16)!
       let seedSameSlot = false;
@@ -1475,6 +1487,7 @@ async function main() {
       }
       lastRenderedSlot = slot;
       lastUsedTemporal = useTempForDenoise;
+      cloudBgIdx = isPingPong ? slot : (1 - slot);
     }
 
     // Dense hole-free 2-pass SRAM denoiser (pass_h + pass_v ONLY):
@@ -1570,7 +1583,7 @@ async function main() {
       if (weather.cloudsDirty || state.inMotionMode || weather.lightningFlash > 0.005 || rainCloudTick) {
         const pc = enc.beginComputePass();
         pc.setPipeline(cloudPipeline);
-        pc.setBindGroup(0, cloudBG);
+        pc.setBindGroup(0, cloudBGs[cloudBgIdx]);
         pc.dispatchWorkgroups(Math.ceil(cloudW / 8), Math.ceil(cloudH / 8), 1);
         pc.end();
         weather.cloudsDirty = false;

@@ -178,8 +178,8 @@ fn pass_h(
     let c_demod = c_dm.y;
     let spp_f = max(c_dm.z, 1.0);
     let c_glossy = c_dm.w;
-    // Pure sky pixels are already clean from precomputed clouds/Nishita -> skip 9-tap bilateral & keep sun/horizons razor-sharp!
-    if (c_d >= 99.0 && c_demod < 0.5 && c_glossy < 0.5) {
+    // Pure sky & bright direct emissive signs/panels have ZERO MC noise -> skip 9-tap bilateral & keep razor-sharp!
+    if (c_demod < 0.5 && c_glossy < 0.5 && (c_d >= 99.0 || luma(center_val) > 2.5)) {
         dst_f16[row_off + gid.x] = pack_hdr(center_val, spp_f);
         return;
     }
@@ -334,7 +334,7 @@ fn pass_v(
     let c_demod = c_dm.y;
     let spp_f = max(c_dm.z, 1.0);
     let c_glossy = c_dm.w;
-    if (c_d >= 99.0 && c_demod < 0.5 && c_glossy < 0.5) {
+    if (c_demod < 0.5 && c_glossy < 0.5 && (c_d >= 99.0 || luma(center_val) > 2.5)) {
         dst_f16[gid.y * params.width + gid.x] = pack_hdr(center_val, spp_f);
         return;
     }
