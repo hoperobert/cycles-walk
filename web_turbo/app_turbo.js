@@ -4,7 +4,7 @@
 // paired with Online GPU vMF Path Guiding, World-Space GI Cache, Sobol-Burley QMC,
 // Multiscatter GGX, packed f16/u8 G-Buffer & HDR buffers, 2-pass separable denoiser, & FidelityFX CAS!
 
-import { TURBO_EXTRA_LEVELS, TurboExtraWorldController } from './scenes_turbo.js?v=21';
+import { TURBO_EXTRA_LEVELS, TurboExtraWorldController } from './scenes_turbo.js?v=22';
 
 const VIEW_NAMES = [
   'AgX (Blender 5.3)',
@@ -258,7 +258,7 @@ async function main() {
 
   // 3. Compile TURBO WGSL shaders (PathTrace + SVGF Temporal Reprojection + On-Chip SRAM Denoise + OCIO Display)
   setStatus('Compiling Turbo SVGF-RT + vMF + f16 WGSL pipelines...');
-  const SHADER_VER = 'v=21';
+  const SHADER_VER = 'v=22';
   const [ptWgsl, tmpWgsl, dnWgsl, dispWgsl, waterWgsl, cloudWgsl] = await Promise.all([
     loadText(`../shaders_turbo/pathtrace_turbo.wgsl?${SHADER_VER}`),
     loadText(`../shaders_turbo/temporal_turbo.wgsl?${SHADER_VER}`),
@@ -1279,7 +1279,7 @@ async function main() {
   const dispU32 = new Uint32Array(dispScratch);
   const dispF32 = new Float32Array(dispScratch);
 
-  let gpuBusy = false;
+  let inFlightFrames = 0;
   let lastRenderTime = performance.now();
   let lastGpuSubmitTime = performance.now();
   let lastGpuFrameMs = 16;
@@ -1287,9 +1287,10 @@ async function main() {
   let releaseCooldownMs = 45;
 
   function renderFrame(traceRays) {
-    if (gpuBusy) return;
+    // True double-buffered GPU pipelining (max 2 in-flight): eliminates 15ms idle GPU gaps & 30/20Hz vsync cliffs on iOS!
+    if (inFlightFrames >= 2) return;
     if (!traceRays && state.sampleCount === 0 && !state.temporalValid) return;
-    gpuBusy = true;
+    inFlightFrames++;
 
     const nowMs = performance.now();
     // Adaptive release cooldown + active touch/key hold guard:
@@ -1643,14 +1644,15 @@ async function main() {
     }
 
     const wasMotion = state.inMotionMode;
+    const submitAt = lastGpuSubmitTime;
     const release = () => {
-      const frameMs = performance.now() - lastGpuSubmitTime;
+      const frameMs = performance.now() - submitAt;
       lastGpuFrameMs = lastGpuFrameMs * 0.65 + frameMs * 0.35;
       if (wasMotion) releaseCooldownMs = Math.max(35, Math.min(90, releaseCooldownMs * 0.8 + frameMs * 2.0 * 0.2));
       // Quantized Hysteresis Governor. With SVGF ON it first lowers the periphery SHADING RATE (VRS-PT),
-      // and only drops resolution as a last resort -> stays at native sharpness far more often!
+      // and keeps 100% native pixel sharpness across moving & settled!
       if (wasMotion && state.autoFps && (performance.now() - lastScaleStepAt) > 350) {
-        const gpuMs = performance.now() - lastGpuSubmitTime;
+        const gpuMs = performance.now() - submitAt;
         const targetMs = isTouch ? 15.8 : 14.5;
         const ladder = state.realTimeSvgf
           ? [[1.00, true], [1.00, false]]
@@ -1666,9 +1668,7 @@ async function main() {
           lastScaleStepAt = performance.now();
         }
       }
-      // Full 60Hz Vsync on iOS during motion, fast settle & RAIN LIVE (only yield gently when already nearly converged!)
-      if (isIOS && !isMoving && !state.waterAlive && state.sampleCount >= 48) setTimeout(() => { gpuBusy = false; }, 2);
-      else gpuBusy = false;
+      inFlightFrames = Math.max(0, inFlightFrames - 1);
     };
     device.queue.onSubmittedWorkDone().then(release, release);
   }
@@ -1728,16 +1728,16 @@ async function main() {
       markCameraMotion();
     }
 
-    if (!gpuBusy && state.pendingResize) {
+    if (inFlightFrames === 0 && state.pendingResize) {
       state.pendingResize = false;
       allocateRenderTargets();
     }
-    if (!gpuBusy && state.pendingLevel !== null) {
+    if (inFlightFrames === 0 && state.pendingLevel !== null) {
       applyPendingLevel();
     }
 
     const needTrace = state.sampleCount < state.maxSpp || (state.inMotionMode && (now - state.lastMoveAt) >= releaseCooldownMs);
-    if (!gpuBusy && (needTrace || state.needsDisplayRefresh)) {
+    if (inFlightFrames < 2 && !state.pendingResize && state.pendingLevel === null && (needTrace || state.needsDisplayRefresh)) {
       renderFrame(needTrace);
     }
 

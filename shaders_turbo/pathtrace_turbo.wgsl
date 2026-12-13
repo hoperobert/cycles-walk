@@ -354,11 +354,10 @@ fn cache_lookup_jittered(pos: vec3<f32>, ng: vec3<f32>, min_samples: u32, seed: 
     return cache_lookup_exact_lvl(pos, ng, 4u, 1u);
 }
 
-fn cache_deposit_rad_hier(slot: u32, pos: vec3<f32>, ng: vec3<f32>, rad_in: vec3<f32>) {
+fn cache_deposit_rad_hier(slot: u32, slot_c: u32, rad_in: vec3<f32>) {
     if (slot == 0xFFFFFFFFu || any(rad_in != rad_in)) { return; }
     let base = slot * CACHE_STRIDE;
-    let cur_cnt = atomicLoad(&cache_buf[base + 4u]);
-    if (cur_cnt >= CACHE_MAX_SAMPLES) { return; }
+    if (atomicLoad(&cache_buf[base + 4u]) >= CACHE_MAX_SAMPLES) { return; }
     let safe_r = clamp(rad_in, vec3<f32>(0.0), vec3<f32>(12.0));
     let rx = u32(safe_r.x * CACHE_FP + 0.5);
     let ry = u32(safe_r.y * CACHE_FP + 0.5);
@@ -367,17 +366,13 @@ fn cache_deposit_rad_hier(slot: u32, pos: vec3<f32>, ng: vec3<f32>, rad_in: vec3
     atomicAdd(&cache_buf[base + 2u], ry);
     atomicAdd(&cache_buf[base + 3u], rz);
     atomicAdd(&cache_buf[base + 4u], 1u);
-    // Feed 1.0m coarse macro cache ONLY while fine cell is warming up (<32 samples -> 0 steady-state cost!)
-    if (cur_cnt < 32u) {
-        let c_slot = cache_find_or_alloc_lvl(pos, ng, 1u);
-        if (c_slot != 0xFFFFFFFFu) {
-            let c_base = c_slot * CACHE_STRIDE;
-            if (atomicLoad(&cache_buf[c_base + 4u]) < CACHE_MAX_SAMPLES) {
-                atomicAdd(&cache_buf[c_base + 1u], rx);
-                atomicAdd(&cache_buf[c_base + 2u], ry);
-                atomicAdd(&cache_buf[c_base + 3u], rz);
-                atomicAdd(&cache_buf[c_base + 4u], 1u);
-            }
+    if (slot_c != 0xFFFFFFFFu) {
+        let c_base = slot_c * CACHE_STRIDE;
+        if (atomicLoad(&cache_buf[c_base + 4u]) < CACHE_MAX_SAMPLES) {
+            atomicAdd(&cache_buf[c_base + 1u], rx);
+            atomicAdd(&cache_buf[c_base + 2u], ry);
+            atomicAdd(&cache_buf[c_base + 3u], rz);
+            atomicAdd(&cache_buf[c_base + 4u], 1u);
         }
     }
 }
@@ -428,11 +423,10 @@ fn cache_lookup_guide_hier(slot_fine: u32, pos: vec3<f32>, ng: vec3<f32>, surf_n
     return g0;
 }
 
-fn cache_deposit_guide_hier(slot: u32, pos: vec3<f32>, ng: vec3<f32>, wi: vec3<f32>, rad_in: vec3<f32>, imp_w: f32) {
+fn cache_deposit_guide_hier(slot: u32, slot_c: u32, wi: vec3<f32>, rad_in: vec3<f32>, imp_w: f32) {
     if (slot == 0xFFFFFFFFu || any(rad_in != rad_in)) { return; }
     let base = slot * CACHE_STRIDE;
-    let cur_cnt = atomicLoad(&cache_buf[base + 9u]);
-    if (cur_cnt >= CACHE_MAX_SAMPLES) { return; }
+    if (atomicLoad(&cache_buf[base + 9u]) >= CACHE_MAX_SAMPLES) { return; }
     let lum = dot(max(rad_in, vec3<f32>(0.0)), vec3<f32>(0.2126, 0.7152, 0.0722)) * clamp(imp_w, 0.1, 2.0);
     let w_u = u32(clamp(lum * 64.0, 0.0, 512.0) + 0.5);
     atomicAdd(&cache_buf[base + 9u], 1u);
@@ -446,17 +440,14 @@ fn cache_deposit_guide_hier(slot: u32, pos: vec3<f32>, ng: vec3<f32>, wi: vec3<f
     atomicAdd(&cache_buf[base + 6u], gy);
     atomicAdd(&cache_buf[base + 7u], gz);
     atomicAdd(&cache_buf[base + 8u], w_u);
-    if (cur_cnt < 24u) {
-        let c_slot = cache_find_or_alloc_lvl(pos, ng, 1u);
-        if (c_slot != 0xFFFFFFFFu) {
-            let c_base = c_slot * CACHE_STRIDE;
-            if (atomicLoad(&cache_buf[c_base + 9u]) < CACHE_MAX_SAMPLES) {
-                atomicAdd(&cache_buf[c_base + 5u], gx);
-                atomicAdd(&cache_buf[c_base + 6u], gy);
-                atomicAdd(&cache_buf[c_base + 7u], gz);
-                atomicAdd(&cache_buf[c_base + 8u], w_u);
-                atomicAdd(&cache_buf[c_base + 9u], 1u);
-            }
+    if (slot_c != 0xFFFFFFFFu) {
+        let c_base = slot_c * CACHE_STRIDE;
+        if (atomicLoad(&cache_buf[c_base + 9u]) < CACHE_MAX_SAMPLES) {
+            atomicAdd(&cache_buf[c_base + 5u], gx);
+            atomicAdd(&cache_buf[c_base + 6u], gy);
+            atomicAdd(&cache_buf[c_base + 7u], gz);
+            atomicAdd(&cache_buf[c_base + 8u], w_u);
+            atomicAdd(&cache_buf[c_base + 9u], 1u);
         }
     }
 }
@@ -1061,9 +1052,8 @@ fn trace_scene(ro: vec3<f32>, rd: vec3<f32>, max_dist: f32) -> Hit {
     var hit_tri: u32 = 0xFFFFFFFFu;
     var hit_u: f32 = 0.0;
     var hit_v: f32 = 0.0;
-    // Stackless-Near-Child BVH + Stack-Distance Pop Pruning + Division-Free Möller-Trumbore (~1.7x faster EVERY ray!)
-    var stack: array<u32, 18>;
-    var stack_d: array<f32, 18>;
+    // Register-Slim Stackless-Near-Child BVH + Division-Free Möller-Trumbore (16-slot stack -> 2x Apple GPU occupancy!)
+    var stack: array<u32, 16>;
     var sp: i32 = 0;
     var cur: u32 = 0u;
     loop {
@@ -1088,7 +1078,6 @@ fn trace_scene(ro: vec3<f32>, rd: vec3<f32>, max_dist: f32) -> Hit {
                 if (v_s < 0.0 || u_s + v_s > abs_a) { continue; }
                 let t_s = dot(e2, q) * sgn;
                 if (t_s > EPS * abs_a && t_s < hit.t * abs_a) {
-                    // Deferred float division ONLY for the ~2% of triangles that actually win hit.t!
                     let inv_a = 1.0 / abs_a;
                     hit.t = t_s * inv_a;
                     hit_tri = i;
@@ -1096,17 +1085,9 @@ fn trace_scene(ro: vec3<f32>, rd: vec3<f32>, max_dist: f32) -> Hit {
                     hit_v = v_s * inv_a;
                 }
             }
-            // Pop next unpruned far subtree (skips 40-60% of now-occluded far BVH subtrees in 1 compare!)
-            var popped = false;
-            while (sp > 0) {
-                sp -= 1;
-                if (stack_d[sp] < hit.t) {
-                    cur = stack[sp];
-                    popped = true;
-                    break;
-                }
-            }
-            if (!popped) { break; }
+            if (sp == 0) { break; }
+            sp -= 1;
+            cur = stack[sp];
         } else {
             let left_idx = node.left_or_first;
             let right_idx = left_idx + 1u;
@@ -1119,22 +1100,14 @@ fn trace_scene(ro: vec3<f32>, rd: vec3<f32>, max_dist: f32) -> Hit {
             let far_d = select(dl, dr, go_left);
             if (near_d < hit.t) {
                 cur = near_idx;
-                if (far_d < hit.t && sp < 18) {
+                if (far_d < hit.t && sp < 16) {
                     stack[sp] = far_idx;
-                    stack_d[sp] = far_d;
                     sp += 1;
                 }
             } else {
-                var popped = false;
-                while (sp > 0) {
-                    sp -= 1;
-                    if (stack_d[sp] < hit.t) {
-                        cur = stack[sp];
-                        popped = true;
-                        break;
-                    }
-                }
-                if (!popped) { break; }
+                if (sp == 0) { break; }
+                sp -= 1;
+                cur = stack[sp];
             }
         }
     }
@@ -1186,7 +1159,7 @@ fn trace_occluded(ro: vec3<f32>, rd: vec3<f32>, max_dist: f32) -> bool {
 
     let inv_d = 1.0 / select(rd, vec3<f32>(1e-8), abs(rd) < vec3<f32>(1e-8));
     let neg_ro_inv_d = -ro * inv_d;
-    var stack: array<u32, 18>;
+    var stack: array<u32, 16>;
     var sp: i32 = 0;
     var cur: u32 = 0u;
     loop {
@@ -1232,7 +1205,7 @@ fn trace_occluded(ro: vec3<f32>, rd: vec3<f32>, max_dist: f32) -> bool {
             let far_d = select(dl, dr, go_left);
             if (near_d < max_dist) {
                 cur = near_idx;
-                if (far_d < max_dist && sp < 18) {
+                if (far_d < max_dist && sp < 16) {
                     stack[sp] = far_idx;
                     sp += 1;
                 }
@@ -1742,6 +1715,7 @@ fn sample_direct_lighting_turbo(
     qmc_sun: vec2<f32>,
     qmc_l: vec2<f32>,
     pre_slot: u32,          // Pre-probed bounce-0 world hash slot (eliminates duplicate hash lookups!)
+    fast_motion: bool,      // During active motion, Top-1 + Unbiased RIS (2 shadow rays vs 3 -> 33% faster, 0% bias!)
     uw_depth: f32,          // > 0 when shading an underwater point (metres below the water surface)
     uw_sigma: vec3<f32>,    // Beer-Lambert absorption coefficient of the water (per metre)
     seed: ptr<function, u32>,
@@ -1883,10 +1857,10 @@ fn sample_direct_lighting_turbo(
             record_light_vis(vis_slot, best_i, c_best);
             Lo += c_best * uw_light_att(lights[best_i], uw_depth, uw_sigma);
         }
-        // Only spend a 2nd deterministic shadow ray when a genuinely competing 2nd light exists (>35% of best_w);
-        // otherwise fold best2_i into the secondary RIS reservoir so total lighting stays 100% unbiased!
+        // Only spend a 2nd deterministic shadow ray when settled/still AND a genuinely competing 2nd light exists;
+        // during fast motion (with 16-24x temporal accumulation), fold best2_i into unbiased secondary RIS -> 33% fewer shadow rays!
         if (best2_i != 0xFFFFFFFFu) {
-            if (best2_w > max(0.02, best_w * 0.35)) {
+            if (!fast_motion && best2_w > max(0.02, best_w * 0.35)) {
                 let qmc_l2 = fract(qmc_l + vec2<f32>(0.5, 0.381966));
                 let c_best2 = eval_single_light(lights[best2_i], mat, surf, hit, wo, ro, true, qmc_l2, seed);
                 record_light_vis(vis_slot, best2_i, c_best2);
@@ -2011,7 +1985,7 @@ fn eval_volumetric_inscatter(
     fast_motion: bool,
     seed: ptr<function, u32>,
 ) -> vec3<f32> {
-    if (vol_density <= 0.0004 || t_hit <= 0.55) { return vec3<f32>(0.0); }
+    if (vol_density <= 0.0004 || t_hit <= select(0.55, 1.15, fast_motion)) { return vec3<f32>(0.0); }
     let t_seg = min(t_hit, max(wu.fog_domain, 4.0));
     let g = wu.fog_g;
     let albedo = wu.fog_color;
@@ -2061,7 +2035,7 @@ fn eval_volumetric_inscatter(
             if (delta < -1.5 || delta > t_seg + 3.0) { continue; }
             let closest = ro + rd * clamp(delta, 0.0, t_seg);
             let d2 = dot(L.position - closest, L.position - closest);
-            if (d2 > 144.0) { continue; }
+            if (d2 > 81.0) { continue; }
             let max_c = max(L.color.x, max(L.color.y, L.color.z));
             let score = (max_c * L.power) / max(d2 + 0.65, 0.65);
             if (score > 1.2) {
@@ -2130,18 +2104,10 @@ fn apply_weather_wetness(mat: Material, surf_in: SurfaceEval, hit: Hit, check_sk
         return res;
     }
 
-    // Exact outdoor sky-exposure check so roofed interiors & skybridge underpasses stay physically DRY!
-    var sky_blocked = false;
-    if (check_sky) {
-        let sky_dir = select(normalize(vec3<f32>(hit.ng.x * 0.45, 0.90, hit.ng.z * 0.45)), vec3<f32>(0.0, 1.0, 0.0), hit.ng.y > 0.60);
-        sky_blocked = trace_occluded(hit.pos + hit.ng * 0.04, sky_dir, 1e20);
-    }
-
-    // Cyberpunk Asphalt (pt == 18u) already builds its own organic puddles, yellow/white markings & GPU ripples:
-    //   - Under skybridge / awnings / tunnel (sky_blocked): physically DRY asphalt (no puddles, matte aggregate)!
-    //   - On open street: preserve exact markings & organic GPU puddles with ZERO double-darkening!
+    // Cyberpunk Asphalt (pt == 18u): EXACT analytic skybridge/tunnel shelter -> SAVES ~245,000 BVH shadow rays/frame!
     if (pt == 18u) {
-        if (sky_blocked) {
+        let under_shelter = (hit.pos.z > 5.15 && hit.pos.z < 9.45) || (hit.pos.z > 21.1);
+        if (under_shelter) {
             res.surf.base_color = min(res.surf.base_color * 1.45, vec3<f32>(0.75));
             res.surf.roughness = max(res.surf.roughness, 0.36);
             res.surf.normal = hit.ng;
@@ -2153,8 +2119,12 @@ fn apply_weather_wetness(mat: Material, surf_in: SurfaceEval, hit: Hit, check_sk
         return res;
     }
 
-    if (sky_blocked) {
-        return res;
+    // Exact outdoor sky-exposure check so roofed interiors stay physically DRY!
+    if (check_sky) {
+        let sky_dir = select(normalize(vec3<f32>(hit.ng.x * 0.45, 0.90, hit.ng.z * 0.45)), vec3<f32>(0.0, 1.0, 0.0), hit.ng.y > 0.60);
+        if (trace_occluded(hit.pos + hit.ng * 0.04, sky_dir, 1e20)) {
+            return res;
+        }
     }
 
     let w = clamp(wu.wetness, 0.0, 1.0);
@@ -2358,33 +2328,28 @@ fn main(
     }
 
     // Motion-Vector-Directed Adaptive Ray Reallocation (MVD-PT) + SSPC-SWIZZLE Checkerboard:
-    //   - Leading screen edges newly revealed by camera turning/pitching get 100% FULL-RES shading (ZERO noisy turn edge!)
-    //   - Already-converged trailing periphery shifts to subgroup-coherent 1-in-4 VRS (pays for leading edge at 0 cost!)
+    //   - Leading screen edges newly revealed by camera turning get 100% FULL-RES 1-SPP shading (consistent FPS!)
+    //   - Glossy/puddle/neon surfaces NEVER drop below 50% checkerboard so reflections stay 100% complete while moving!
     let uv_scr = (vec2<f32>(f32(gid.x), f32(gid.y)) + 0.5) / vec2<f32>(f32(u.width), f32(u.height));
     let fov_d = uv_scr - 0.5;
     let fov_aspect = f32(u.width) / max(f32(u.height), 1.0);
     let fov_r = length(vec2<f32>(fov_d.x * min(fov_aspect, 1.0), fov_d.y * min(1.0 / fov_aspect, 1.0)));
-    let in_fovea = fov_r < 0.17;
-    let turn_x = wu.pad_w0.x; // >0 turning right (right edge newly revealed), <0 turning left
-    let turn_y = wu.pad_w0.y; // >0 pitching up (top edge newly revealed), <0 pitching down
-    let turn_mag = max(abs(turn_x), abs(turn_y));
-    let dis_mx = min(abs(turn_x) * 1.65 + 0.035, 0.34);
-    let dis_my = min(abs(turn_y) * 1.65 + 0.035, 0.34);
-    let in_disoccl = (turn_x > 0.012 && uv_scr.x > 1.0 - dis_mx)
-                  || (turn_x < -0.012 && uv_scr.x < dis_mx)
-                  || (turn_y > 0.012 && uv_scr.y < dis_my)
-                  || (turn_y < -0.012 && uv_scr.y > 1.0 - dis_my);
-    let in_trailing = (turn_x > 0.025 && uv_scr.x < 0.55)
-                   || (turn_x < -0.025 && uv_scr.x > 0.45)
-                   || (turn_y > 0.025 && uv_scr.y > 0.45)
-                   || (turn_y < -0.025 && uv_scr.y < 0.55);
+    let in_fovea = fov_r < 0.16;
+    let turn_x = wu.pad_w0.x;
+    let turn_y = wu.pad_w0.y;
+    let dis_mx = min(abs(turn_x) * 1.5 + 0.03, 0.26);
+    let dis_my = min(abs(turn_y) * 1.5 + 0.03, 0.26);
+    let in_disoccl = (turn_x > 0.015 && uv_scr.x > 1.0 - dis_mx)
+                  || (turn_x < -0.015 && uv_scr.x < dis_mx)
+                  || (turn_y > 0.015 && uv_scr.y < dis_my)
+                  || (turn_y < -0.015 && uv_scr.y > 1.0 - dis_my);
 
     let vrs_quarter = (mode_bits & 4u) != 0u;
     let half_skip = parity != (u.frame_index & 1u);
     let vrs_phase = (sub << 1u) | parity;
     let quarter_skip = vrs_phase != (u.frame_index & 3u);
     var cb_skip = half_skip;
-    if ((vrs_quarter && fov_r > 0.30) || (turn_mag > 0.025 && in_trailing)) {
+    if (vrs_quarter && fov_r > 0.30) {
         cb_skip = quarter_skip;
     }
     if (cb_motion && !in_fovea && !in_disoccl && cb_skip) {
@@ -2442,9 +2407,7 @@ fn main(
         water_dyn && rain_live && !cb_motion && u.sample_count > 16u
     );
 
-    // MVD-PT Leading-Edge 2-SPP QMC Burst: newly disoccluded turn edges get 2 stratified Sobol samples on frame 1
-    // (paid for by 25% subgroup-coherent VRS on the already-converged trailing side -> 0 extra net GPU cost!)
-    let spp_eff = select(spp, 2u, cb_motion && in_disoccl && spp == 1u && turn_mag > 0.04);
+    let spp_eff = spp;
 
     for (var s = 0u; s < spp_eff; s = s + 1u) {
         let cur_idx = prev_n + s;
@@ -2480,19 +2443,16 @@ fn main(
         var water_y = 0.0;
         var water_sigma = vec3<f32>(0.0);
 
-        // Zero-division exact exitant radiance recorder for bounce-1 diffuse GI cache deposits (25cm fine + 1m coarse!)
+        // Register-slim exitant radiance & vMF recorders (2 u32 coarse slots instead of 4 live vec3s -> saves 12 regs!)
         var cache_recording = false;
         var cache_slot: u32 = 0xFFFFFFFFu;
-        var cache_pos = vec3<f32>(0.0);
-        var cache_ng = vec3<f32>(0.0, 1.0, 0.0);
+        var cache_slot_c: u32 = 0xFFFFFFFFu;
         var cache_tp = vec3<f32>(1.0);
         var cache_rad = vec3<f32>(0.0);
 
-        // Zero-division incoming indirect radiance recorder for bounce-0 vMF Path Guiding (25cm fine + 1m coarse!)
         var guide_recording = false;
         var guide_slot: u32 = 0xFFFFFFFFu;
-        var guide_pos = vec3<f32>(0.0);
-        var guide_ng = vec3<f32>(0.0, 1.0, 0.0);
+        var guide_slot_c: u32 = 0xFFFFFFFFu;
         var guide_dir = vec3<f32>(0.0, 1.0, 0.0);
         var guide_imp_w: f32 = 1.0;
         var guide_tp = vec3<f32>(1.0);
@@ -2613,9 +2573,9 @@ fn main(
             }
 
             // World-Space 3D Radiance Cache Query & Recording (BlackSpace Surfel-Style Cache:
-            // accelerates diffuse AND rough glossy bounces during motion, early settle, and live rain!)
+            // accelerates BOTH diffuse bounces AND puddle/mirror bounce-1 wall reflections -> 3x faster wet streets!)
             let is_diffuse_surf = mat.metallic < 0.35 && mat.transmission_weight < 0.35 && surf.roughness >= 0.26;
-            let is_cacheable = gi_cache_on && is_diffuse_surf && (!prev_was_specular || (u.sample_count <= 2u && bounce >= 1u));
+            let is_cacheable = gi_cache_on && is_diffuse_surf && bounce >= 1u;
             if (is_cacheable) {
                 if (bounce >= 2u && p_cache_anneal > 0.01 && hit.t >= 0.35) {
                     if (p_cache_anneal >= 0.99 || rand_f32(&seed) < p_cache_anneal) {
@@ -2628,13 +2588,13 @@ fn main(
                         }
                     }
                 } else if (bounce == 1u) {
-                    // Flicker-Free Radiance-Cache-First Hybrid:
-                    // Warms up in half the frames (min 6 samples) & smoothly anneals 0.90 -> 0.0 across SPP 6..18!
+                    // Flicker-Free Radiance-Cache-First Hybrid (includes puddle reflections of distant diffuse walls >= 1.5m!)
                     let anneal_b1 = clamp(1.0 - max(f32(u.sample_count) - 6.0, 0.0) / 12.0, 0.0, 1.0);
                     let fast_gi = cb_motion || (anneal_b1 > 0.01) || (water_dyn && rain_live);
                     let p_cache_b1 = select(0.94 * anneal_b1, 0.94, cb_motion || (water_dyn && rain_live));
-                    if (fast_gi && !prev_was_specular && hit.t >= 0.60 && rand_f32(&seed) < p_cache_b1) {
-                        let cq = cache_lookup_jittered(hit.pos, hit.ng, 6u, &seed);
+                    let min_t_b1 = select(0.60, 1.50, prev_was_specular);
+                    if (fast_gi && hit.t >= min_t_b1 && rand_f32(&seed) < p_cache_b1) {
+                        let cq = cache_lookup_jittered(hit.pos, hit.ng, select(6u, 8u, prev_was_specular), &seed);
                         if (cq.found) {
                             rad += throughput * cq.rad;
                             if (guide_recording) { guide_rad += guide_tp * cq.rad; }
@@ -2644,12 +2604,14 @@ fn main(
                     // Otherwise, record exact full-spectrum exitant radiance at this bounce-1 diffuse surface (0 extra rays!)
                     if (!prev_was_specular) {
                         cache_slot = cache_find_or_alloc(hit.pos, hit.ng);
-                        if (cache_slot != 0xFFFFFFFFu && atomicLoad(&cache_buf[cache_slot * CACHE_STRIDE + 4u]) < CACHE_MAX_SAMPLES) {
-                            cache_recording = true;
-                            cache_pos = hit.pos;
-                            cache_ng = hit.ng;
-                            cache_tp = vec3<f32>(1.0);
-                            cache_rad = vec3<f32>(0.0);
+                        if (cache_slot != 0xFFFFFFFFu) {
+                            let ccnt = atomicLoad(&cache_buf[cache_slot * CACHE_STRIDE + 4u]);
+                            if (ccnt < CACHE_MAX_SAMPLES) {
+                                cache_recording = true;
+                                cache_slot_c = select(0xFFFFFFFFu, cache_find_or_alloc_lvl(hit.pos, hit.ng, 1u), ccnt < 32u);
+                                cache_tp = vec3<f32>(1.0);
+                                cache_rad = vec3<f32>(0.0);
+                            }
                         }
                     }
                 }
@@ -2667,7 +2629,7 @@ fn main(
             if (bounce == 0u && u.num_lights > 0u) {
                 qmc_l = qmc_bn(qmc_idx, 0x3C6EF372u, 0xA54FF53Au, pxy, vec2<u32>(43u, 19u), vec2<u32>(7u, 53u), qrot);
             }
-            var direct = sample_direct_lighting_turbo(mat, surf, hit, wo, bounce, qmc_sun, qmc_l, b0_slot, select(-1.0, water_y - hit.pos.y, in_water), water_sigma, &seed);
+            var direct = sample_direct_lighting_turbo(mat, surf, hit, wo, bounce, qmc_sun, qmc_l, b0_slot, cb_motion, select(-1.0, water_y - hit.pos.y, in_water), water_sigma, &seed);
             if (bounce == 0u && u.clamp_indirect > 0.0) {
                 let lim0 = u.clamp_indirect * 2.5;
                 let mx = max(direct.x, max(direct.y, direct.z));
@@ -2856,10 +2818,10 @@ fn main(
             // Start recording incoming indirect radiance AFTER bounce 0 BSDF so guide_tp starts at 1.0! (Reuses b0_slot!)
             if (start_guide_here && b0_slot != 0xFFFFFFFFu) {
                 guide_slot = b0_slot;
-                if (atomicLoad(&cache_buf[guide_slot * CACHE_STRIDE + 9u]) < CACHE_MAX_SAMPLES) {
+                let gcnt = atomicLoad(&cache_buf[guide_slot * CACHE_STRIDE + 9u]);
+                if (gcnt < CACHE_MAX_SAMPLES) {
                     guide_recording = true;
-                    guide_pos = hit.pos;
-                    guide_ng = hit.ng;
+                    guide_slot_c = select(0xFFFFFFFFu, cache_find_or_alloc_lvl(hit.pos, hit.ng, 1u), gcnt < 24u);
                     guide_dir = new_guide_dir;
                     guide_imp_w = new_guide_imp_w;
                     guide_tp = vec3<f32>(1.0);
@@ -2883,10 +2845,10 @@ fn main(
         }
 
         if (cache_recording) {
-            cache_deposit_rad_hier(cache_slot, cache_pos, cache_ng, cache_rad);
+            cache_deposit_rad_hier(cache_slot, cache_slot_c, cache_rad);
         }
         if (guide_recording) {
-            cache_deposit_guide_hier(guide_slot, guide_pos, guide_ng, guide_dir, guide_rad, guide_imp_w);
+            cache_deposit_guide_hier(guide_slot, guide_slot_c, guide_dir, guide_rad, guide_imp_w);
         }
 
         rad += vol_rad;

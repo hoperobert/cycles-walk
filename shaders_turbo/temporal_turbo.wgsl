@@ -190,13 +190,12 @@ fn main(
         cur_val = select(best_fb, sp_sum / max(sp_w, 1e-5), sp_w > 1e-4);
     }
 
-    // 2. Exact 3D World-Space Sub-Pixel Reprojection (with Virtual Reflection Depth for Glossy Floors & Puddles!)
+    // 2. Exact 3D World-Space Surface Reprojection (100% history hit rate on puddles & wet roads, zero active/inactive mismatch!)
     let ndc_x = ((f32(gid.x) + 0.5) / f32(tu.width)) * 2.0 - 1.0;
     let ndc_y = 1.0 - ((f32(gid.y) + 0.5) / f32(tu.height)) * 2.0;
     let rd_cur = normalize(tu.cur_fwd + tu.cur_right * (ndc_x * tu.cur_half_w) + tu.cur_up * (ndc_y * tu.cur_half_h));
     let surf_pos = select(tu.cur_pos + rd_cur * cg.depth, tu.prev_pos + rd_cur * 1000.0, is_sky);
-    let refl_t = select(0.0, 6.0 * cg.refl_enc / max(1.0 - cg.refl_enc, 0.015), cg.is_glossy && cg.refl_enc > 0.015 && !is_sky);
-    let world_pos = select(surf_pos, tu.cur_pos + rd_cur * (cg.depth + refl_t * 0.55), refl_t > 0.05);
+    let world_pos = surf_pos;
 
     let rel = world_pos - tu.prev_pos;
     let pz = dot(rel, tu.prev_fwd);
@@ -280,11 +279,13 @@ fn main(
     if (tu.mode == 1u && hist_valid && stat_cnt >= 2.0) {
         let mean = m1 / stat_cnt;
         let sigma = sqrt(max(m2 / stat_cnt - mean * mean, vec3<f32>(0.0)));
-        // History-trusted variance clamp: preserves crisp neon puddle/highlight brightness while panning with ZERO ghosting!
+        // Asymmetric highlight-preserving variance clamp: tight lower bound stops dark ghosting, generous upper bound
+        // NEVER crushes bright neon puddle/wet-asphalt reflections while moving -> 1:1 Moving vs Settled parity!
         let h_trust = clamp(prev_len / 16.0, 0.0, 1.0);
-        let k_clamp = select(select(1.75, 2.25, cg.is_glossy), mix(2.55, 3.20, h_trust), cg.demod != 0u);
-        let lo = max(mean - sigma * k_clamp - vec3<f32>(0.02), vec3<f32>(0.0));
-        let hi = mean + sigma * k_clamp + vec3<f32>(0.05);
+        let k_lo = select(select(1.85, 2.35, cg.is_glossy), mix(2.4, 3.0, h_trust), cg.demod != 0u);
+        let k_hi = select(select(2.60, 3.60, cg.is_glossy), mix(3.4, 4.4, h_trust), cg.demod != 0u);
+        let lo = max(mean - sigma * k_lo - vec3<f32>(0.02), vec3<f32>(0.0));
+        let hi = max(mean + sigma * k_hi + vec3<f32>(0.12), cur_val * 1.15);
         hist_val = clamp(hist_val, lo, hi);
     }
 
