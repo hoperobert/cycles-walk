@@ -111,7 +111,7 @@ fn load_into_shared_f16(slot: u32, idx: u32) {
     sh_dm[slot] = vec4<f32>(nzd.y, select(0.0, 1.0, is_d), v4.a, select(0.0, 1.0, is_g));
 }
 
-fn edge_weight_sh(c_n: vec3<f32>, c_a: vec3<f32>, c_d: f32, c_demod: f32, c_glossy: f32, c_l: f32, s_slot: u32, sigma_c: f32, sigma_d: f32) -> f32 {
+fn edge_weight_sh(c_n: vec3<f32>, c_a: vec3<f32>, c_d: f32, c_demod: f32, c_glossy: f32, c_l: f32, c_v: vec3<f32>, s_slot: u32, sigma_c: f32, sigma_d: f32) -> f32 {
     let s_dm = sh_dm[s_slot];
     if (abs(c_demod - s_dm.y) > 0.5 || abs(c_glossy - s_dm.w) > 0.5) {
         return 0.0;
@@ -125,8 +125,15 @@ fn edge_weight_sh(c_n: vec3<f32>, c_a: vec3<f32>, c_d: f32, c_demod: f32, c_glos
         let a_diff = c_a - sh_a[s_slot];
         w_a = exp(-dot(a_diff, a_diff) / (2.0 * 0.10 * 0.10));
     }
-    let l_diff = abs(c_l - log2(luma(sh_v[s_slot]) + 0.05));
-    let w_l = exp(-(l_diff * l_diff) / (2.0 * sigma_c * sigma_c));
+    // Full 3-channel RGB color edge-stopping on glossy/puddles -> ZERO cyan/magenta smear & razor-sharp neon reflections!
+    var w_l: f32;
+    if (c_glossy > 0.5) {
+        let cd = c_v - sh_v[s_slot];
+        w_l = exp(-dot(cd, cd) / (2.0 * sigma_c * sigma_c));
+    } else {
+        let l_diff = abs(c_l - log2(luma(sh_v[s_slot]) + 0.05));
+        w_l = exp(-(l_diff * l_diff) / (2.0 * sigma_c * sigma_c));
+    }
     return w_n * w_d * w_a * w_l;
 }
 
@@ -210,36 +217,36 @@ fn pass_h(
         let nl_ok = abs(c_demod - sh_dm[c_slot - 1u].y) < 0.5 && abs(c_glossy - sh_dm[c_slot - 1u].w) < 0.5 && dot(c_n, sh_n[c_slot - 1u]) > 0.85 && abs(c_d - sh_dm[c_slot - 1u].x) < max(0.10 * c_d, 0.08);
         let nr_ok = abs(c_demod - sh_dm[c_slot + 1u].y) < 0.5 && abs(c_glossy - sh_dm[c_slot + 1u].w) < 0.5 && dot(c_n, sh_n[c_slot + 1u]) > 0.85 && abs(c_d - sh_dm[c_slot + 1u].x) < max(0.10 * c_d, 0.08);
         if (nl_ok && nr_ok) {
-            let med = max(min(vl, vr), min(max(vl, vr), center_val));
-            guide_val = mix(med, center_val, t_settle);
-            // Rank-order firefly despeckler: isolated 1px (and low-SPP 2px cluster) bright RIS speckles get clamped
-            // while sharp step shadow edges (where one side has both +-1 & +-2 bright) stay 100% untouched!
-            if (c_demod > 0.5 && spp_f < 32.0) {
-                var nb_hi = max(vl, vr);
-                if (spp_f < 18.0) {
-                    let vl2 = sh_v[c_slot - 2u];
-                    let vr2 = sh_v[c_slot + 2u];
-                    let nl2_ok = abs(c_demod - sh_dm[c_slot - 2u].y) < 0.5 && dot(c_n, sh_n[c_slot - 2u]) > 0.85 && abs(c_d - sh_dm[c_slot - 2u].x) < max(0.12 * c_d, 0.10);
-                    let nr2_ok = abs(c_demod - sh_dm[c_slot + 2u].y) < 0.5 && dot(c_n, sh_n[c_slot + 2u]) > 0.85 && abs(c_d - sh_dm[c_slot + 2u].x) < max(0.12 * c_d, 0.10);
-                    if (nl2_ok && nr2_ok) {
-                        nb_hi = min(nb_hi, max(vl2, vr2) * 1.35 + vec3<f32>(0.05));
+            if (c_demod > 0.5) {
+                let med = max(min(vl, vr), min(max(vl, vr), center_val));
+                guide_val = mix(med, center_val, t_settle);
+                if (spp_f < 32.0) {
+                    var nb_hi = max(vl, vr);
+                    if (spp_f < 18.0) {
+                        let vl2 = sh_v[c_slot - 2u];
+                        let vr2 = sh_v[c_slot + 2u];
+                        let nl2_ok = abs(c_demod - sh_dm[c_slot - 2u].y) < 0.5 && dot(c_n, sh_n[c_slot - 2u]) > 0.85 && abs(c_d - sh_dm[c_slot - 2u].x) < max(0.12 * c_d, 0.10);
+                        let nr2_ok = abs(c_demod - sh_dm[c_slot + 2u].y) < 0.5 && dot(c_n, sh_n[c_slot + 2u]) > 0.85 && abs(c_d - sh_dm[c_slot + 2u].x) < max(0.12 * c_d, 0.10);
+                        if (nl2_ok && nr2_ok) {
+                            nb_hi = min(nb_hi, max(vl2, vr2) * 1.35 + vec3<f32>(0.05));
+                        }
                     }
+                    let spike_cap = nb_hi * mix(2.0, 3.4, t_settle) + vec3<f32>(0.06);
+                    center_val = min(center_val, spike_cap);
                 }
-                let spike_cap = nb_hi * mix(2.0, 3.4, t_settle) + vec3<f32>(0.06);
-                center_val = min(center_val, spike_cap);
-            } else if (c_glossy > 0.5 && spp_f < 20.0) {
+            } else if (spp_f < 5.0) {
+                // Only tame isolated 1px low-SPP fireflies on glossy puddles (NEVER clip crisp reflected neon lines!)
                 let nb_hi_g = max(vl, vr);
-                center_val = min(center_val, nb_hi_g * mix(1.85, 2.8, t_settle) + vec3<f32>(0.12));
+                center_val = min(center_val, nb_hi_g * 2.6 + vec3<f32>(0.18));
             }
         }
     }
     var var_boost = 0.0;
-    if (cnt >= 2.0) {
+    if (cnt >= 2.0 && c_glossy < 0.5) {
         let mean = m1 / cnt;
         let std_v = sqrt(max(m2 / cnt - mean * mean, vec3<f32>(0.0)));
         let l_mean = lm1 / cnt;
         let l_std = sqrt(max(lm2 / cnt - l_mean * l_mean, 0.0));
-        // Only boost sigma_c when center is NOT on a clean monotone step edge (high-frequency noise vs shadow edge!)
         let vl_l = log2(luma(sh_v[c_slot - 1u]) + 0.05);
         let vr_l = log2(luma(sh_v[c_slot + 1u]) + 0.05);
         let step_edge = abs(vl_l - vr_l);
@@ -255,25 +262,27 @@ fn pass_h(
         }
     }
 
-    // SVGF Variance-Guided Edge-Stopping sigma_c (single-cycle hardware inverseSqrt -> zero pow() transcendentals!):
+    // SVGF Edge-Stopping sigma_c: tight Reinhard RGB sigma on mirror puddles -> ZERO neon color smear or blur!
     let inv_sq = inverseSqrt(spp_f);
-    let sigma_c = select(select(1.15 * inv_sq + 0.10, 1.15 * inv_sq + 0.10, c_glossy > 0.5), 1.55 * inv_sq + 0.14 + var_boost, c_demod > 0.5);
+    let sigma_c = select(select(1.15 * inv_sq + 0.10, 0.13 * inv_sq + 0.032, c_glossy > 0.5), 1.55 * inv_sq + 0.14 + var_boost, c_demod > 0.5);
     let sigma_d = max(0.08 * c_d, 0.06);
     let center_l = log2(luma(guide_val) + 0.05);
 
-    let kw_c = mix(kw_wide[4], kw_tight[4], t_settle);
+    let kw_glossy = array<f32, 9>(0.0, 0.0, 0.05, 0.18, 0.54, 0.18, 0.05, 0.0, 0.0);
+    let kw_c = select(mix(kw_wide[4], kw_tight[4], t_settle), kw_glossy[4], c_glossy > 0.5);
     var sum_c = center_val * kw_c;
     var sum_w = kw_c;
 
-    // 100% on-chip SRAM adaptive 5-tap (converged >=14 SPP -> 45% faster & razor-sharp!) vs 9-tap bilateral filter!
-    let k_lo = select(0, 2, spp_f >= 14.0);
-    let k_hi = select(9, 7, spp_f >= 14.0);
+    // Glossy puddles & converged (>=14 SPP) always use razor-sharp 5-tap (+-2px) kernel -> 45% faster & crystal-clear reflections!
+    let fast_5 = spp_f >= 14.0 || c_glossy > 0.5;
+    let k_lo = select(0, 2, fast_5);
+    let k_hi = select(9, 7, fast_5);
     for (var k = k_lo; k < k_hi; k = k + 1) {
         if (k == 4) { continue; }
         let off = select(offs_t[k], offs_w[k], use_wide);
         let s_slot = u32(i32(c_slot) + off);
-        let kw = mix(kw_wide[k], kw_tight[k], t_settle);
-        let w = kw * edge_weight_sh(c_n, c_a, c_d, c_demod, c_glossy, center_l, s_slot, sigma_c, sigma_d);
+        let kw = select(mix(kw_wide[k], kw_tight[k], t_settle), kw_glossy[k], c_glossy > 0.5);
+        let w = kw * edge_weight_sh(c_n, c_a, c_d, c_demod, c_glossy, center_l, center_val, s_slot, sigma_c, sigma_d);
         sum_c += sh_v[s_slot] * w;
         sum_w += w;
     }
@@ -321,7 +330,7 @@ fn pass_v(
 
     // Vertical rank-order firefly despeckler + local variance boost (completes 2D H+V speckle elimination!)
     var v_boost = 0.0;
-    if ((c_demod > 0.5 && spp_f < 32.0) || (c_glossy > 0.5 && spp_f < 20.0)) {
+    if ((c_demod > 0.5 && spp_f < 32.0) || (c_glossy > 0.5 && spp_f < 5.0)) {
         let vu = sh_v[c_slot - 1u];
         let vd = sh_v[c_slot + 1u];
         let nu_ok = abs(c_demod - sh_dm[c_slot - 1u].y) < 0.5 && abs(c_glossy - sh_dm[c_slot - 1u].w) < 0.5 && dot(c_n, sh_n[c_slot - 1u]) > 0.85 && abs(c_d - sh_dm[c_slot - 1u].x) < max(0.10 * c_d, 0.08);
@@ -345,28 +354,30 @@ fn pass_v(
                 let spike_v = abs(lc - 0.5 * (lu + ld)) - abs(lu - ld) * 0.5;
                 v_boost = clamp(max(spike_v, 0.0) * 1.1 * (1.0 - t_settle * 0.75), 0.0, 1.15);
             } else {
-                center_val = min(center_val, max(vu, vd) * mix(1.85, 2.8, t_settle) + vec3<f32>(0.12));
+                center_val = min(center_val, max(vu, vd) * 2.6 + vec3<f32>(0.18));
             }
         }
     }
 
     let inv_sq = inverseSqrt(spp_f);
-    let sigma_c = select(select(1.15 * inv_sq + 0.10, 1.15 * inv_sq + 0.10, c_glossy > 0.5), 1.55 * inv_sq + 0.14 + v_boost, c_demod > 0.5);
+    let sigma_c = select(select(1.15 * inv_sq + 0.10, 0.13 * inv_sq + 0.032, c_glossy > 0.5), 1.55 * inv_sq + 0.14 + v_boost, c_demod > 0.5);
     let sigma_d = max(0.08 * c_d, 0.06);
     let center_l = log2(luma(center_val) + 0.05);
 
-    let kw_c = mix(kw_wide[4], kw_tight[4], t_settle);
+    let kw_glossy = array<f32, 9>(0.0, 0.0, 0.05, 0.18, 0.54, 0.18, 0.05, 0.0, 0.0);
+    let kw_c = select(mix(kw_wide[4], kw_tight[4], t_settle), kw_glossy[4], c_glossy > 0.5);
     var sum_c = center_val * kw_c;
     var sum_w = kw_c;
 
-    let k_lo = select(0, 2, spp_f >= 14.0);
-    let k_hi = select(9, 7, spp_f >= 14.0);
+    let fast_5 = spp_f >= 14.0 || c_glossy > 0.5;
+    let k_lo = select(0, 2, fast_5);
+    let k_hi = select(9, 7, fast_5);
     for (var k = k_lo; k < k_hi; k = k + 1) {
         if (k == 4) { continue; }
         let off = select(offs_t[k], offs_w[k], use_wide);
         let s_slot = u32(i32(c_slot) + off);
-        let kw = mix(kw_wide[k], kw_tight[k], t_settle);
-        let w = kw * edge_weight_sh(c_n, c_a, c_d, c_demod, c_glossy, center_l, s_slot, sigma_c, sigma_d);
+        let kw = select(mix(kw_wide[k], kw_tight[k], t_settle), kw_glossy[k], c_glossy > 0.5);
+        let w = kw * edge_weight_sh(c_n, c_a, c_d, c_demod, c_glossy, center_l, center_val, s_slot, sigma_c, sigma_d);
         sum_c += sh_v[s_slot] * w;
         sum_w += w;
     }

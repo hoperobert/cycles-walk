@@ -145,6 +145,8 @@ fn main(
     var sp_w = 0.0;
     var best_fb = vec3<f32>(0.0);
     var best_fb_d = 1e30;
+    var refl_sum = 0.0;
+    var refl_w = 0.0;
     let rad = select(1, 2, tu.mode == 1u);
 
     for (var dy = -rad; dy <= rad; dy = dy + 1) {
@@ -170,12 +172,20 @@ fn main(
             let ndot = max(dot(cg.normal, ng.normal), 0.0);
             let d_lim = max(0.14 * cg.depth, 0.14);
             if (ndot > 0.78 && dd < d_lim) {
-                m1 += nv;
-                m2 += nv * nv;
-                stat_cnt += 1.0;
+                // Glossy mirror puddles use tight 3x3 stats (|dx|<=1,|dy|<=1) so crisp reflected neon lines don't smear!
+                if (!cg.is_glossy || (abs(dx) <= 1 && abs(dy) <= 1)) {
+                    m1 += nv;
+                    m2 += nv * nv;
+                    stat_cnt += 1.0;
+                    if (cg.is_glossy && ng.refl_enc > 0.01) {
+                        let rw = 1.0 / (1.0 + f32(dx * dx + dy * dy));
+                        refl_sum += ng.refl_enc * rw;
+                        refl_w += rw;
+                    }
+                }
 
                 // Tight distance-weighted Gaussian falloff (extra-tight on glossy/emissive to prevent any disocclusion smear!)
-                let dist_k = select(1.45, 0.85, cg.demod != 0u);
+                let dist_k = select(1.85, 0.85, cg.demod != 0u);
                 let dist_w = exp(-f32(dx * dx + dy * dy) * dist_k);
                 let w_alb = select(exp(-alb_d2 / (2.0 * 0.10 * 0.10)), 1.0, cg.demod != 0u);
                 let bw = dist_w * w_alb * pow12(ndot) * exp(-dd / max(0.06 * cg.depth, 0.06));
@@ -190,103 +200,139 @@ fn main(
         cur_val = select(best_fb, sp_sum / max(sp_w, 1e-5), sp_w > 1e-4);
     }
 
-    // 2. Exact 3D World-Space Surface Reprojection (100% history hit rate on puddles & wet roads, zero active/inactive mismatch!)
+    // 2. Exact 3D Surface + Mirror Virtual-Depth Reprojection (eliminates walking parallax smear in puddles!)
     let ndc_x = ((f32(gid.x) + 0.5) / f32(tu.width)) * 2.0 - 1.0;
     let ndc_y = 1.0 - ((f32(gid.y) + 0.5) / f32(tu.height)) * 2.0;
     let rd_cur = normalize(tu.cur_fwd + tu.cur_right * (ndc_x * tu.cur_half_w) + tu.cur_up * (ndc_y * tu.cur_half_h));
     let surf_pos = select(tu.cur_pos + rd_cur * cg.depth, tu.prev_pos + rd_cur * 1000.0, is_sky);
-    let world_pos = surf_pos;
+    let cam_delta = length(tu.cur_pos - tu.prev_pos);
+    let eff_refl_enc = select(cg.refl_enc, select(0.0, refl_sum / max(refl_w, 1e-5), refl_w > 1e-4), is_inactive_cb && cg.is_glossy);
+    let use_virt = cg.is_glossy && !is_sky && eff_refl_enc > 0.02 && cam_delta > 0.002;
+    let refl_t = clamp(6.0 * eff_refl_enc / max(1.0 - eff_refl_enc, 0.02), 0.25, 36.0);
+    let virt_pos = tu.cur_pos + rd_cur * (cg.depth + refl_t);
 
-    let rel = world_pos - tu.prev_pos;
-    let pz = dot(rel, tu.prev_fwd);
-    let expected_prev_d = select(length(surf_pos - tu.prev_pos), 100.0, is_sky);
+    let oxs = array<i32, 4>(0, 1, 0, 1);
+    let oys = array<i32, 4>(0, 0, 1, 1);
+    let pw_i = i32(tu.prev_width);
+    let ph_i = i32(tu.prev_height);
+    let cross_res = (tu.prev_width != tu.width || tu.prev_height != tu.height);
+    let n_tol = select(0.88, 0.78, cross_res);
 
     var hist_valid = false;
     var hist_val = cur_val;
     var prev_len = 0.0;
 
-    if (pz > 0.05) {
-        let p_ndc_x = dot(rel, tu.prev_right) / (pz * tu.prev_half_w);
-        let p_ndc_y = dot(rel, tu.prev_up) / (pz * tu.prev_half_h);
-        let pu = p_ndc_x * 0.5 + 0.5;
-        let pv = 0.5 - p_ndc_y * 0.5;
+    // Try Virtual Reflection Point first on moving glossy puddles (validated against the flat puddle plane!),
+    // falling back cleanly to exact surface reprojection near puddle edges.
+    let n_passes = select(1, 2, use_virt);
+    for (var rp = 0; rp < n_passes; rp = rp + 1) {
+        if (hist_valid) { break; }
+        let is_virt_pass = use_virt && (rp == 0);
+        let target_pos = select(surf_pos, virt_pos, is_virt_pass);
+        let rel = target_pos - tu.prev_pos;
+        let pz = dot(rel, tu.prev_fwd);
+        let expected_prev_d = select(length(surf_pos - tu.prev_pos), 100.0, is_sky);
 
-        if (pu >= 0.0 && pu <= 1.0 && pv >= 0.0 && pv <= 1.0) {
-            // Cross-resolution history reprojection: uses prev_width/prev_height so resolution changes
-            // (70% -> 85% -> 100% VRS or moving -> settled) preserve 100% of temporal history with ZERO flicker!
-            let pw_i = i32(tu.prev_width);
-            let ph_i = i32(tu.prev_height);
-            let fx = pu * f32(tu.prev_width) - 0.5;
-            let fy = pv * f32(tu.prev_height) - 0.5;
-            let x0 = i32(floor(fx));
-            let y0 = i32(floor(fy));
-            let tx_raw = fract(fx);
-            let ty_raw = fract(fy);
-            // Hermite S-curve sharpened sub-pixel weights on non-demodulated glossy/emissive -> eliminates recursive bilinear blur!
-            let tx = select(tx_raw, tx_raw * tx_raw * (3.0 - 2.0 * tx_raw), cg.demod == 0u);
-            let ty = select(ty_raw, ty_raw * ty_raw * (3.0 - 2.0 * ty_raw), cg.demod == 0u);
+        if (pz > 0.05) {
+            let p_ndc_x = dot(rel, tu.prev_right) / (pz * tu.prev_half_w);
+            let p_ndc_y = dot(rel, tu.prev_up) / (pz * tu.prev_half_h);
+            let pu = p_ndc_x * 0.5 + 0.5;
+            let pv = 0.5 - p_ndc_y * 0.5;
 
-            let bws = array<f32, 4>(
-                (1.0 - tx) * (1.0 - ty),
-                tx * (1.0 - ty),
-                (1.0 - tx) * ty,
-                tx * ty,
-            );
-            let oxs = array<i32, 4>(0, 1, 0, 1);
-            let oys = array<i32, 4>(0, 0, 1, 1);
-
-            var h_sum = vec3<f32>(0.0);
-            var h_len_sum = 0.0;
-            var h_w = 0.0;
-            let cross_res = (tu.prev_width != tu.width || tu.prev_height != tu.height);
-            let d_tol = max(0.08 * expected_prev_d, 0.14) * select(1.0, 1.8, cross_res);
-            let n_tol = select(0.88, 0.78, cross_res);
-
-            for (var k = 0; k < 4; k = k + 1) {
-                let sx = x0 + oxs[k];
-                let sy = y0 + oys[k];
-                if (sx < 0 || sx >= pw_i || sy < 0 || sy >= ph_i) { continue; }
-                let pidx = u32(sy) * tu.prev_width + u32(sx);
-                let pg = unpack_g(prev_gbuf[pidx]);
-                if (pg.demod != cg.demod || pg.is_glossy != cg.is_glossy) { continue; }
-                if (cg.demod == 0u && dot(cg.albedo - pg.albedo, cg.albedo - pg.albedo) > select(0.12, 0.22, cross_res)) { continue; }
-
-                let ok_sky = is_sky && pg.depth >= 99.0;
-                let ok_geo = !is_sky && pg.depth < 99.0 &&
-                             dot(cg.normal, pg.normal) > n_tol &&
-                             abs(expected_prev_d - pg.depth) < d_tol;
-                if (ok_sky || ok_geo) {
-                    let ph = prev_hist[pidx];
-                    let pv_sp = to_space(max(ph.rgb, vec3<f32>(0.0)), pg.albedo, pg.demod, pg.is_glossy);
-                    let w = bws[k];
-                    h_sum += pv_sp * w;
-                    h_len_sum += ph.a * w;
-                    h_w += w;
+            if (pu >= 0.0 && pu <= 1.0 && pv >= 0.0 && pv <= 1.0) {
+                let fx = pu * f32(tu.prev_width) - 0.5;
+                let fy = pv * f32(tu.prev_height) - 0.5;
+                let x0 = i32(floor(fx));
+                let y0 = i32(floor(fy));
+                let tx_raw = fract(fx);
+                let ty_raw = fract(fy);
+                // Steep sub-pixel snap on glossy mirror puddles -> eliminates multi-frame recursive bilinear blur!
+                var tx = tx_raw;
+                var ty = ty_raw;
+                if (cg.is_glossy) {
+                    tx = smoothstep(0.24, 0.76, tx_raw);
+                    ty = smoothstep(0.24, 0.76, ty_raw);
+                } else if (cg.demod == 0u) {
+                    tx = tx_raw * tx_raw * (3.0 - 2.0 * tx_raw);
+                    ty = ty_raw * ty_raw * (3.0 - 2.0 * ty_raw);
                 }
-            }
 
-            if (h_w > 0.05) {
-                hist_valid = true;
-                hist_val = h_sum / h_w;
-                prev_len = h_len_sum / h_w;
+                let bws = array<f32, 4>(
+                    (1.0 - tx) * (1.0 - ty),
+                    tx * (1.0 - ty),
+                    (1.0 - tx) * ty,
+                    tx * ty,
+                );
+
+                var h_sum = vec3<f32>(0.0);
+                var h_len_sum = 0.0;
+                var h_w = 0.0;
+                let d_tol = max(0.08 * expected_prev_d, 0.14) * select(1.0, 1.8, cross_res);
+
+                for (var k = 0; k < 4; k = k + 1) {
+                    let sx = x0 + oxs[k];
+                    let sy = y0 + oys[k];
+                    if (sx < 0 || sx >= pw_i || sy < 0 || sy >= ph_i) { continue; }
+                    let pidx = u32(sy) * tu.prev_width + u32(sx);
+                    let pg = unpack_g(prev_gbuf[pidx]);
+                    if (pg.demod != cg.demod || pg.is_glossy != cg.is_glossy) { continue; }
+                    if (cg.demod == 0u && dot(cg.albedo - pg.albedo, cg.albedo - pg.albedo) > select(0.12, 0.22, cross_res)) { continue; }
+
+                    let ok_sky = is_sky && pg.depth >= 99.0;
+                    var ok_geo = false;
+                    if (!is_sky && pg.depth < 99.0 && dot(cg.normal, pg.normal) > n_tol) {
+                        if (is_virt_pass) {
+                            // Plane-coplanarity check: accepts any tap on the same flat mirror puddle/road surface!
+                            let s_ndc_x = ((f32(sx) + 0.5) / f32(tu.prev_width)) * 2.0 - 1.0;
+                            let s_ndc_y = 1.0 - ((f32(sy) + 0.5) / f32(tu.prev_height)) * 2.0;
+                            let prev_rd = normalize(tu.prev_fwd + tu.prev_right * (s_ndc_x * tu.prev_half_w) + tu.prev_up * (s_ndc_y * tu.prev_half_h));
+                            let prev_surf = tu.prev_pos + prev_rd * pg.depth;
+                            ok_geo = abs(dot(prev_surf - surf_pos, cg.normal)) < 0.12;
+                        } else {
+                            ok_geo = abs(expected_prev_d - pg.depth) < d_tol;
+                        }
+                    }
+                    if (ok_sky || ok_geo) {
+                        let ph = prev_hist[pidx];
+                        let pv_sp = to_space(max(ph.rgb, vec3<f32>(0.0)), pg.albedo, pg.demod, pg.is_glossy);
+                        let w = bws[k];
+                        h_sum += pv_sp * w;
+                        h_len_sum += ph.a * w;
+                        h_w += w;
+                    }
+                }
+
+                if (h_w > 0.05) {
+                    hist_valid = true;
+                    hist_val = h_sum / h_w;
+                    prev_len = h_len_sum / h_w;
+                }
             }
         }
     }
 
-    // 3. 5x5 Variance-Guided Anti-Ghosting Neighborhood Clamping — ONLY during active motion (tu.mode == 1u)!
-    //    When stationary (tu.mode == 2u, right after letting go), there is NO motion ghosting — clamping the
-    //    clean 24-frame history against a noisy 1-SPP frame would re-inject grain & brightness shift on release!
+    // 3. Variance-Guided Anti-Ghosting Neighborhood Clamping — ONLY during active motion (tu.mode == 1u)!
+    //    On glossy puddles (Reinhard [0,1] space), use TIGHT color-accurate bounds so reflection trails die in 1 frame!
     if (tu.mode == 1u && hist_valid && stat_cnt >= 2.0) {
         let mean = m1 / stat_cnt;
         let sigma = sqrt(max(m2 / stat_cnt - mean * mean, vec3<f32>(0.0)));
-        // Asymmetric highlight-preserving variance clamp: tight lower bound stops dark ghosting, generous upper bound
-        // NEVER crushes bright neon puddle/wet-asphalt reflections while moving -> 1:1 Moving vs Settled parity!
-        let h_trust = clamp(prev_len / 16.0, 0.0, 1.0);
-        let k_lo = select(select(1.85, 2.35, cg.is_glossy), mix(2.4, 3.0, h_trust), cg.demod != 0u);
-        let k_hi = select(select(2.60, 3.60, cg.is_glossy), mix(3.4, 4.4, h_trust), cg.demod != 0u);
-        let lo = max(mean - sigma * k_lo - vec3<f32>(0.02), vec3<f32>(0.0));
-        let hi = max(mean + sigma * k_hi + vec3<f32>(0.12), cur_val * 1.15);
-        hist_val = clamp(hist_val, lo, hi);
+        if (cg.is_glossy) {
+            let k_g = select(1.40, 1.15, cam_delta > 0.005);
+            var lo = max(mean - sigma * k_g - vec3<f32>(0.022), vec3<f32>(0.0));
+            var hi = min(mean + sigma * (k_g + 0.25) + vec3<f32>(0.028), vec3<f32>(0.975));
+            if (!is_inactive_cb) {
+                lo = min(lo, cur_val);
+                hi = max(hi, cur_val);
+            }
+            hist_val = clamp(hist_val, lo, hi);
+        } else {
+            let h_trust = clamp(prev_len / 16.0, 0.0, 1.0);
+            let k_lo = select(1.85, mix(2.4, 3.0, h_trust), cg.demod != 0u);
+            let k_hi = select(2.60, mix(3.4, 4.4, h_trust), cg.demod != 0u);
+            let lo = max(mean - sigma * k_lo - vec3<f32>(0.02), vec3<f32>(0.0));
+            let hi = max(mean + sigma * k_hi + vec3<f32>(0.12), cur_val * 1.15);
+            hist_val = clamp(hist_val, lo, hi);
+        }
     }
 
     // 4. Temporal Blending (Crimson Desert / BlackSpace Motion + Smooth Settle Handoff)
@@ -294,17 +340,15 @@ fn main(
     var out_len = 1.0;
 
     if (tu.mode == 1u) {
-        // Real-Time Motion Mode: accumulate up to 24 effective SPP on diffuse GI (14 on glossy/wet reflections)!
-        let max_hist = select(select(8.0, 14.0, cg.is_glossy), 24.0, cg.demod != 0u);
+        // Real-Time Motion Mode: 24 SPP diffuse GI, crisp responsive 6 SPP mirror puddles (ZERO laggy reflection trails!)
+        let max_hist = select(select(8.0, 6.0, cg.is_glossy), 24.0, cg.demod != 0u);
         if (hist_valid) {
             if (is_inactive_cb) {
-                // Reprojected inactive pixel keeps 100% pure crisp history on glossy/emissive (ZERO spatial blur bleed!)
+                // Reprojected inactive pixel keeps 100% pure crisp clamped history on glossy/emissive (ZERO spatial blur bleed!)
                 out_len = clamp(prev_len, 1.0, max_hist);
                 out_sp = mix(hist_val, cur_val, select(0.0, 0.03, cg.demod != 0u));
             } else {
                 out_len = min(prev_len + 1.0, max_hist);
-                // History-guided anti-boil spike suppression: prevents isolated 1-SPP fireflies from injecting
-                // static boil into temporal history while staying 100% responsive to genuine lighting changes!
                 var safe_cur = cur_val;
                 if (prev_len >= 5.0 && cg.demod != 0u) {
                     let max_cur = hist_val * 3.2 + vec3<f32>(0.35);
@@ -312,28 +356,31 @@ fn main(
                 }
                 // Direct emissive neon signs & sky have ZERO MC noise -> use crisp 0.90 current weight (razor-sharp while turning!)
                 let is_crisp_emit = (cg.demod == 0u && !cg.is_glossy) && (is_sky || luma_t(cur_val) > 1.5);
+                let glossy_min_a = select(0.24, 0.36, cam_delta > 0.005);
                 let alpha = select(
-                    max(1.0 / out_len, select(select(0.22, 0.11, cg.is_glossy), 0.055, cg.demod != 0u)),
+                    max(1.0 / out_len, select(select(0.22, glossy_min_a, cg.is_glossy), 0.055, cg.demod != 0u)),
                     0.90,
                     is_crisp_emit
                 );
                 out_sp = mix(hist_val, safe_cur, alpha);
             }
         } else {
-            // Spatial-first 5x5 disocclusion fill: newly revealed screen edges immediately get 12-sample bilateral GI!
+            // Spatial-first disocclusion fill (crisp on glossy puddles, 5x5 on diffuse GI)
             out_len = 2.0;
-            out_sp = select(cur_val, mix(cur_val, sp_sum / max(sp_w, 1e-5), 0.85), sp_w > 1e-4 && (cg.demod != 0u || cg.is_glossy));
+            let fill_w = select(0.85, 0.35, cg.is_glossy);
+            out_sp = select(cur_val, mix(cur_val, sp_sum / max(sp_w, 1e-5), fill_w), sp_w > 1e-4 && (cg.demod != 0u || cg.is_glossy));
         }
     } else {
-        // Mode 2: Fast Seamless Monotonic Settle Handoff (frames 1..10 after stopping -> smoothly glides 88% -> 0%!)
-        // Keeps eff_spp strictly monotonic from motion's 9.0 -> settle_n so Cascade 1+2 NEVER snap off-then-on on release!
+        // Mode 2: Fast Seamless Monotonic Settle Handoff (frames 1..10 after stopping -> faster settle on crisp puddles!)
         let settle_n = max(f32(tu.frame_index), 1.0);
         if (hist_valid) {
-            let w_prev = clamp(0.88 * (1.0 - (settle_n - 1.0) / 10.0), 0.0, 0.88);
+            let max_prev = select(0.88, 0.55, cg.is_glossy);
+            let span = select(10.0, 5.0, cg.is_glossy);
+            let w_prev = clamp(max_prev * (1.0 - (settle_n - 1.0) / span), 0.0, max_prev);
             out_sp = mix(cur_val, hist_val, w_prev);
-            out_len = max(settle_n, mix(settle_n, min(prev_len, 16.0), w_prev));
+            out_len = max(settle_n, mix(settle_n, min(prev_len, select(16.0, 6.0, cg.is_glossy)), w_prev));
         } else {
-            out_sp = select(cur_val, mix(cur_val, sp_sum / max(sp_w, 1e-5), 0.55), sp_w > 1e-4 && settle_n <= 2.0 && (cg.demod != 0u || cg.is_glossy));
+            out_sp = select(cur_val, mix(cur_val, sp_sum / max(sp_w, 1e-5), select(0.55, 0.25, cg.is_glossy)), sp_w > 1e-4 && settle_n <= 2.0 && (cg.demod != 0u || cg.is_glossy));
             out_len = settle_n;
         }
     }
