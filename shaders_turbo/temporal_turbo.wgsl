@@ -38,19 +38,24 @@ struct TemporalUniforms {
 
 struct GSample {
     albedo: vec3<f32>,
+    refl_enc: f32,
     normal: vec3<f32>,
     depth: f32,
     demod: u32,
+    is_glossy: bool,
 }
 
 fn unpack_g(g: vec4<u32>) -> GSample {
+    let ax = unpack4x8unorm(g.x);
     let nxy = unpack2x16float(g.y);
     let nzd = unpack2x16float(g.z);
     var s: GSample;
-    s.albedo = unpack4x8unorm(g.x).rgb;
+    s.albedo = ax.rgb;
+    s.refl_enc = ax.a;
     s.normal = vec3<f32>(nxy.x, nxy.y, nzd.x);
     s.depth = nzd.y;
     s.demod = g.w & 1u;
+    s.is_glossy = (g.w & 4u) != 0u;
     return s;
 }
 
@@ -58,12 +63,20 @@ fn safe_alb(a: vec3<f32>) -> vec3<f32> {
     return max(a, vec3<f32>(0.05));
 }
 
-fn to_space(c: vec3<f32>, alb: vec3<f32>, demod: u32) -> vec3<f32> {
-    return select(c, c / safe_alb(alb), demod != 0u);
+fn luma_t(c: vec3<f32>) -> f32 {
+    return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
 }
 
-fn from_space(v: vec3<f32>, alb: vec3<f32>, demod: u32) -> vec3<f32> {
-    return select(v, v * safe_alb(alb), demod != 0u);
+fn to_space(c: vec3<f32>, alb: vec3<f32>, demod: u32, is_glossy: bool) -> vec3<f32> {
+    if (demod != 0u) { return c / safe_alb(alb); }
+    if (is_glossy) { return c / (1.0 + luma_t(c)); }
+    return c;
+}
+
+fn from_space(v: vec3<f32>, alb: vec3<f32>, demod: u32, is_glossy: bool) -> vec3<f32> {
+    if (demod != 0u) { return v * safe_alb(alb); }
+    if (is_glossy) { return v / max(1.0 - luma_t(v), 0.025); }
+    return v;
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -105,7 +118,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let na = cur_accum[nidx];
             if (na.a < -0.5) { continue; } // Skip inactive checkerboard neighbors
             let ng = unpack_g(cur_gbuf[nidx]);
-            let nv = to_space(max(na.rgb, vec3<f32>(0.0)), ng.albedo, ng.demod);
+            let nv = to_space(max(na.rgb, vec3<f32>(0.0)), ng.albedo, ng.demod, ng.is_glossy);
 
             let dd = abs(cg.depth - ng.depth);
             let alb_d2 = dot(cg.albedo - ng.albedo, cg.albedo - ng.albedo);
@@ -134,20 +147,22 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    var cur_val = to_space(max(raw_cur.rgb, vec3<f32>(0.0)), cg.albedo, cg.demod);
+    var cur_val = to_space(max(raw_cur.rgb, vec3<f32>(0.0)), cg.albedo, cg.demod, cg.is_glossy);
     if (is_inactive_cb) {
         cur_val = select(best_fb, sp_sum / max(sp_w, 1e-5), sp_w > 1e-4);
     }
 
-    // 2. Exact 3D World-Space Sub-Pixel Reprojection into Previous Camera
+    // 2. Exact 3D World-Space Sub-Pixel Reprojection (with Virtual Reflection Depth for Glossy Floors & Puddles!)
     let ndc_x = ((f32(gid.x) + 0.5) / f32(tu.width)) * 2.0 - 1.0;
     let ndc_y = 1.0 - ((f32(gid.y) + 0.5) / f32(tu.height)) * 2.0;
     let rd_cur = normalize(tu.cur_fwd + tu.cur_right * (ndc_x * tu.cur_half_w) + tu.cur_up * (ndc_y * tu.cur_half_h));
-    let world_pos = select(tu.cur_pos + rd_cur * cg.depth, tu.prev_pos + rd_cur * 1000.0, is_sky);
+    let surf_pos = select(tu.cur_pos + rd_cur * cg.depth, tu.prev_pos + rd_cur * 1000.0, is_sky);
+    let refl_t = select(0.0, 6.0 * cg.refl_enc / max(1.0 - cg.refl_enc, 0.015), cg.is_glossy && cg.refl_enc > 0.015 && !is_sky);
+    let world_pos = select(surf_pos, tu.cur_pos + rd_cur * (cg.depth + refl_t * 0.55), refl_t > 0.05);
 
     let rel = world_pos - tu.prev_pos;
     let pz = dot(rel, tu.prev_fwd);
-    let expected_prev_d = select(length(rel), 100.0, is_sky);
+    let expected_prev_d = select(length(surf_pos - tu.prev_pos), 100.0, is_sky);
 
     var hist_valid = false;
     var hist_val = cur_val;
@@ -196,7 +211,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                              abs(expected_prev_d - pg.depth) < d_tol;
                 if (ok_sky || ok_geo) {
                     let ph = prev_hist[pidx];
-                    let pv_sp = to_space(max(ph.rgb, vec3<f32>(0.0)), pg.albedo, pg.demod);
+                    let pv_sp = to_space(max(ph.rgb, vec3<f32>(0.0)), pg.albedo, pg.demod, pg.is_glossy);
                     let w = bws[k];
                     h_sum += pv_sp * w;
                     h_len_sum += ph.a * w;
@@ -228,8 +243,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var out_len = 1.0;
 
     if (tu.mode == 1u) {
-        // Real-Time Motion Mode: accumulate up to 24 effective SPP on diffuse GI (8 on glossy/water)!
-        let max_hist = select(8.0, 24.0, cg.demod != 0u);
+        // Real-Time Motion Mode: accumulate up to 24 effective SPP on diffuse GI (14 on glossy/wet reflections)!
+        let max_hist = select(select(8.0, 14.0, cg.is_glossy), 24.0, cg.demod != 0u);
         if (hist_valid) {
             if (is_inactive_cb) {
                 // Reprojected inactive pixel keeps its clean history with subtle 10% fresh neighbor anchor!
@@ -237,13 +252,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 out_sp = mix(hist_val, cur_val, 0.10);
             } else {
                 out_len = min(prev_len + 1.0, max_hist);
-                let alpha = max(1.0 / out_len, select(0.15, 0.055, cg.demod != 0u));
+                let alpha = max(1.0 / out_len, select(select(0.15, 0.095, cg.is_glossy), 0.055, cg.demod != 0u));
                 out_sp = mix(hist_val, cur_val, alpha);
             }
         } else {
             // Spatial-first disocclusion fill: newly revealed screen edges immediately get 3x3 bilateral GI!
             out_len = 1.0;
-            out_sp = select(cur_val, mix(cur_val, sp_sum / max(sp_w, 1e-5), 0.72), sp_w > 1e-4 && cg.demod != 0u);
+            out_sp = select(cur_val, mix(cur_val, sp_sum / max(sp_w, 1e-5), 0.72), sp_w > 1e-4 && (cg.demod != 0u || cg.is_glossy));
         }
     } else {
         // Mode 2: Seamless Settle Handoff (frames 1..7 after stopping -> decays moving history to 0% smoothly!)
@@ -259,6 +274,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    let final_rgb = max(from_space(out_sp, cg.albedo, cg.demod), vec3<f32>(0.0));
+    let final_rgb = max(from_space(out_sp, cg.albedo, cg.demod, cg.is_glossy), vec3<f32>(0.0));
     out_hist[idx] = vec4<f32>(final_rgb, out_len);
 }

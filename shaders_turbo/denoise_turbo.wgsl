@@ -25,11 +25,11 @@ struct DenoiseParams {
 @group(0) @binding(3) var<storage, read_write> dst_f16: array<vec2<u32>>;
 @group(0) @binding(4) var<storage, read> src_f16: array<vec2<u32>>;
 
-// On-chip GPU Shared SRAM (~4.3 KB per 64-thread strip with +-8px halo — well within WebGPU 16 KB minimum!)
-var<workgroup> sh_v: array<vec3<f32>, 80>;  // radiance or demodulated lighting
+// On-chip GPU Shared SRAM (~5.1 KB per 64-thread strip with +-8px halo — well within WebGPU 16 KB minimum!)
+var<workgroup> sh_v: array<vec3<f32>, 80>;  // radiance, demodulated diffuse lighting, or Reinhard-compressed glossy
 var<workgroup> sh_n: array<vec3<f32>, 80>;  // surface normal
 var<workgroup> sh_a: array<vec3<f32>, 80>;  // surface albedo
-var<workgroup> sh_dm: array<vec3<f32>, 80>; // (depth, demod_flag, eff_spp)
+var<workgroup> sh_dm: array<vec4<f32>, 80>; // (depth, demod_flag, eff_spp, is_glossy)
 
 fn luma(c: vec3<f32>) -> f32 {
     return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
@@ -50,6 +50,16 @@ fn safe_albedo(a: vec3<f32>) -> vec3<f32> {
     return max(a, vec3<f32>(0.05));
 }
 
+fn to_reinhard(c: vec3<f32>) -> vec3<f32> {
+    let sc = max(c, vec3<f32>(0.0));
+    return sc / (1.0 + luma(sc));
+}
+
+fn from_reinhard(c: vec3<f32>) -> vec3<f32> {
+    let sc = clamp(c, vec3<f32>(0.0), vec3<f32>(0.975));
+    return sc / max(1.0 - luma(sc), 0.025);
+}
+
 fn load_into_shared_f32(slot: u32, idx: u32) {
     let g = gbuf[idx];
     let alb = unpack4x8unorm(g.x).rgb;
@@ -57,14 +67,18 @@ fn load_into_shared_f32(slot: u32, idx: u32) {
     let nzd = unpack2x16float(g.z);
     let src = accum_src[idx];
     let is_d = (g.w & 1u) != 0u;
+    let is_g = (g.w & 4u) != 0u && !is_d;
     // Effective SPP is PER PIXEL: SVGF history length when temporal is active, else the pixel's own sample count
     // (gbuf.w bits 8..) -> freshly re-converging pixels get stronger filtering while converged ones stay razor sharp.
     let px_n = f32(g.w >> 8u);
     let eff_spp = select(select(max(f32(params.sample_count), 1.0), clamp(px_n, 1.0, 512.0), px_n >= 1.0), clamp(src.a, 1.0, 512.0), params.use_temporal_len != 0u);
-    sh_v[slot] = select(src.rgb, src.rgb / safe_albedo(alb), is_d);
+    var v = src.rgb;
+    if (is_d) { v = v / safe_albedo(alb); }
+    else if (is_g) { v = to_reinhard(v); }
+    sh_v[slot] = v;
     sh_n[slot] = vec3<f32>(nxy.x, nxy.y, nzd.x);
     sh_a[slot] = alb;
-    sh_dm[slot] = vec3<f32>(nzd.y, select(0.0, 1.0, is_d), eff_spp);
+    sh_dm[slot] = vec4<f32>(nzd.y, select(0.0, 1.0, is_d), eff_spp, select(0.0, 1.0, is_g));
 }
 
 fn load_into_shared_f16(slot: u32, idx: u32) {
@@ -73,15 +87,17 @@ fn load_into_shared_f16(slot: u32, idx: u32) {
     let nxy = unpack2x16float(g.y);
     let nzd = unpack2x16float(g.z);
     let v4 = unpack_hdr(src_f16[idx]);
+    let is_d = (g.w & 1u) != 0u;
+    let is_g = (g.w & 4u) != 0u && !is_d;
     sh_v[slot] = v4.rgb;
     sh_n[slot] = vec3<f32>(nxy.x, nxy.y, nzd.x);
     sh_a[slot] = alb;
-    sh_dm[slot] = vec3<f32>(nzd.y, select(0.0, 1.0, (g.w & 1u) != 0u), v4.a);
+    sh_dm[slot] = vec4<f32>(nzd.y, select(0.0, 1.0, is_d), v4.a, select(0.0, 1.0, is_g));
 }
 
-fn edge_weight_sh(c_n: vec3<f32>, c_a: vec3<f32>, c_d: f32, c_demod: f32, c_l: f32, s_slot: u32, sigma_c: f32, sigma_d: f32) -> f32 {
+fn edge_weight_sh(c_n: vec3<f32>, c_a: vec3<f32>, c_d: f32, c_demod: f32, c_glossy: f32, c_l: f32, s_slot: u32, sigma_c: f32, sigma_d: f32) -> f32 {
     let s_dm = sh_dm[s_slot];
-    if (abs(c_demod - s_dm.y) > 0.5) {
+    if (abs(c_demod - s_dm.y) > 0.5 || abs(c_glossy - s_dm.w) > 0.5) {
         return 0.0;
     }
     let n_dot = max(dot(c_n, sh_n[s_slot]), 0.0);
@@ -138,8 +154,9 @@ fn pass_h(
     let c_d = c_dm.x;
     let c_demod = c_dm.y;
     let spp_f = max(c_dm.z, 1.0);
+    let c_glossy = c_dm.w;
     let t_settle = clamp((spp_f - 1.0) / 14.0, 0.0, 1.0);
-    // Multi-scale Crimson-Desert / À-Trous kernel: wide +-8px on low-SPP diffuse irradiance, tight +-3px on glossy/settled!
+    // Multi-scale Crimson-Desert / À-Trous kernel: wide +-8px on low-SPP diffuse irradiance, tight +-4px on glossy/settled!
     let use_wide = c_demod > 0.5 && spp_f < 18.0;
     let offs_w = array<i32, 9>(-8, -5, -3, -1, 0, 1, 3, 5, 8);
     let offs_t = array<i32, 9>(-4, -3, -2, -1, 0, 1, 2, 3, 4);
@@ -155,7 +172,7 @@ fn pass_h(
         let off = select(offs_t[k], offs_w[k], use_wide);
         let s_slot = u32(i32(c_slot) + off);
         let s_dm = sh_dm[s_slot];
-        if (abs(c_demod - s_dm.y) < 0.5 && dot(c_n, sh_n[s_slot]) > 0.85 && abs(c_d - s_dm.x) < max(0.12 * c_d, 0.10)) {
+        if (abs(c_demod - s_dm.y) < 0.5 && abs(c_glossy - s_dm.w) < 0.5 && dot(c_n, sh_n[s_slot]) > 0.85 && abs(c_d - s_dm.x) < max(0.12 * c_d, 0.10)) {
             let v = sh_v[s_slot];
             m1 += v;
             m2 += v * v;
@@ -166,7 +183,7 @@ fn pass_h(
     if (cnt >= 2.0) {
         let mean = m1 / cnt;
         let std_v = sqrt(max(m2 / cnt - mean * mean, vec3<f32>(0.0)));
-        if (c_demod > 0.5) {
+        if (c_demod > 0.5 || c_glossy > 0.5) {
             guide_val = mix(mean, center_val, t_settle);
         }
         if (spp_f <= 2.5) {
@@ -179,7 +196,7 @@ fn pass_h(
         }
     }
 
-    let sigma_c = select(2.2 / sqrt(spp_f) + 0.18, 4.4 / pow(spp_f, 0.42) + 0.28, c_demod > 0.5);
+    let sigma_c = select(select(2.2 / sqrt(spp_f) + 0.18, 2.8 / sqrt(spp_f) + 0.24, c_glossy > 0.5), 4.4 / pow(spp_f, 0.42) + 0.28, c_demod > 0.5);
     let sigma_d = max(0.08 * c_d, 0.06);
     let center_l = log2(luma(guide_val) + 0.05);
 
@@ -193,7 +210,7 @@ fn pass_h(
         let off = select(offs_t[k], offs_w[k], use_wide);
         let s_slot = u32(i32(c_slot) + off);
         let kw = mix(kw_wide[k], kw_tight[k], t_settle);
-        let w = kw * edge_weight_sh(c_n, c_a, c_d, c_demod, center_l, s_slot, sigma_c, sigma_d);
+        let w = kw * edge_weight_sh(c_n, c_a, c_d, c_demod, c_glossy, center_l, s_slot, sigma_c, sigma_d);
         sum_c += sh_v[s_slot] * w;
         sum_w += w;
     }
@@ -231,6 +248,7 @@ fn pass_v(
     let c_d = c_dm.x;
     let c_demod = c_dm.y;
     let spp_f = max(c_dm.z, 1.0);
+    let c_glossy = c_dm.w;
     let t_settle = clamp((spp_f - 1.0) / 14.0, 0.0, 1.0);
     let use_wide = c_demod > 0.5 && spp_f < 18.0;
     let offs_w = array<i32, 9>(-8, -5, -3, -1, 0, 1, 3, 5, 8);
@@ -238,7 +256,7 @@ fn pass_v(
     let kw_wide = array<f32, 9>(0.07, 0.11, 0.14, 0.17, 0.18, 0.17, 0.14, 0.11, 0.07);
     let kw_tight = array<f32, 9>(0.02, 0.05, 0.11, 0.21, 0.32, 0.21, 0.11, 0.05, 0.02);
 
-    let sigma_c = select(2.2 / sqrt(spp_f) + 0.18, 4.4 / pow(spp_f, 0.42) + 0.28, c_demod > 0.5);
+    let sigma_c = select(select(2.2 / sqrt(spp_f) + 0.18, 2.8 / sqrt(spp_f) + 0.24, c_glossy > 0.5), 4.4 / pow(spp_f, 0.42) + 0.28, c_demod > 0.5);
     let sigma_d = max(0.08 * c_d, 0.06);
     let center_l = log2(luma(center_val) + 0.05);
 
@@ -251,7 +269,7 @@ fn pass_v(
         let off = select(offs_t[k], offs_w[k], use_wide);
         let s_slot = u32(i32(c_slot) + off);
         let kw = mix(kw_wide[k], kw_tight[k], t_settle);
-        let w = kw * edge_weight_sh(c_n, c_a, c_d, c_demod, center_l, s_slot, sigma_c, sigma_d);
+        let w = kw * edge_weight_sh(c_n, c_a, c_d, c_demod, c_glossy, center_l, s_slot, sigma_c, sigma_d);
         sum_c += sh_v[s_slot] * w;
         sum_w += w;
     }
@@ -259,6 +277,8 @@ fn pass_v(
     var out_c = sum_c / max(sum_w, 1e-5);
     if (c_demod > 0.5) {
         out_c *= safe_albedo(c_a);
+    } else if (c_glossy > 0.5) {
+        out_c = from_reinhard(out_c);
     }
     dst_f16[gid.y * params.width + gid.x] = pack_hdr(out_c, spp_f);
 }

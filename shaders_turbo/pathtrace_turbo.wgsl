@@ -164,6 +164,7 @@ struct WaterUniforms {
 }
 @group(0) @binding(9) var water_tex: texture_2d<f32>;
 @group(0) @binding(10) var<uniform> wu: WaterUniforms;
+@group(0) @binding(12) var cloud_tex: texture_2d<f32>;
 
 // ============================================================================
 // Ultra-Fast PCG32 + Blender 5.3 Owen-Scrambled 2D Sobol QMC (Sobol-Burley!)
@@ -687,22 +688,34 @@ fn eval_procedural_surface(mat: Material, pos: vec3<f32>, ng: vec3<f32>, bounce:
     if (pt == 12u) {
         // Surrealist Polished Checkered Marble Floor
         let ts = 0.90;
-        let cx = i32(floor(uv.x / ts));
-        let cy = i32(floor(uv.y / ts));
+        let u_ts = uv / ts;
+        let cx = i32(floor(u_ts.x));
+        let cy = i32(floor(u_ts.y));
         let is_light = ((cx + cy) & 1) == 0;
         if (bounce >= 2u) {
             out.base_color = select(vec3<f32>(0.08, 0.08, 0.09), vec3<f32>(0.85, 0.82, 0.77), is_light);
             out.roughness = 0.15;
             return out;
         }
+        // Analytical ray-footprint box-filtered checkerboard AA (eliminates grazing distant shimmer!)
+        let to_cam = u.cam_pos - pos;
+        let cam_d = length(to_cam);
+        let ndotv_c = max(abs(dot(ng, to_cam / max(cam_d, 1e-4))), 0.06);
+        let fw = clamp((cam_d * u.sensor_half_h * 2.2) / (f32(u.height) * ndotv_c * ts), 0.002, 1.0);
+        let p_a = u_ts + 0.5 * fw;
+        let p_b = u_ts - 0.5 * fw;
+        let tri_a = abs(fract(p_a * 0.5) - 0.5) * 2.0;
+        let tri_b = abs(fract(p_b * 0.5) - 0.5) * 2.0;
+        let i_chk = (tri_a - tri_b) / fw;
+        let chk_t = clamp(0.5 - 0.5 * i_chk.x * i_chk.y, 0.0, 1.0);
         let vein = sin((uv.x * 2.4 + uv.y * 1.9) + fast_noise3(pos * 1.6) * 4.6);
-        let v_mask = smoothstep(0.78, 0.99, abs(vein));
+        let v_mask = smoothstep(0.78, 0.99, abs(vein)) * (1.0 - smoothstep(0.12, 0.55, fw));
         let light_col = mix(vec3<f32>(0.88, 0.85, 0.80), vec3<f32>(0.68, 0.65, 0.62), v_mask * 0.45);
         let dark_col = mix(vec3<f32>(0.055, 0.058, 0.068), vec3<f32>(0.24, 0.23, 0.22), v_mask * 0.45);
-        let local = fract(uv / ts) * ts;
-        let grout = smoothstep(0.0, 0.006, min(local.x, ts - local.x)) * smoothstep(0.0, 0.006, min(local.y, ts - local.y));
-        out.base_color = select(dark_col, light_col, is_light) * mix(0.55, 1.0, grout);
-        out.roughness = mix(0.55, 0.11, grout);
+        let local = fract(u_ts) * ts;
+        let grout = mix(smoothstep(0.0, 0.006, min(local.x, ts - local.x)) * smoothstep(0.0, 0.006, min(local.y, ts - local.y)), 1.0, smoothstep(0.08, 0.40, fw));
+        out.base_color = mix(dark_col, light_col, chk_t) * mix(0.55, 1.0, grout);
+        out.roughness = mix(0.55, 0.11 + smoothstep(0.15, 0.70, fw) * 0.08, grout);
         return out;
     }
 
@@ -1342,6 +1355,31 @@ fn eval_nishita_sky_ex(rd: vec3<f32>, include_sun_disk: bool, bounce: u32, jitte
 
 fn eval_nishita_sky(rd: vec3<f32>, include_sun_disk: bool) -> vec3<f32> {
     return eval_nishita_sky_ex(rd, include_sun_disk, 1u, 0.5);
+}
+
+// Quarter-res precomputed 16-step volumetric cloud + sky bilinear lookup + exact native-res sun disk!
+fn sample_cloud_sky_primary(px: vec2<u32>, rd: vec3<f32>, include_sun_disk: bool) -> vec3<f32> {
+    let dims = textureDimensions(cloud_tex);
+    let uv = (vec2<f32>(px) + 0.5) / vec2<f32>(f32(u.width), f32(u.height));
+    let f = uv * vec2<f32>(dims) - 0.5;
+    let i0 = vec2<i32>(floor(f));
+    let t = fract(f);
+    let mx = vec2<i32>(dims) - vec2<i32>(1);
+    let c00 = textureLoad(cloud_tex, clamp(i0, vec2<i32>(0), mx), 0);
+    let c10 = textureLoad(cloud_tex, clamp(i0 + vec2<i32>(1, 0), vec2<i32>(0), mx), 0);
+    let c01 = textureLoad(cloud_tex, clamp(i0 + vec2<i32>(0, 1), vec2<i32>(0), mx), 0);
+    let c11 = textureLoad(cloud_tex, clamp(i0 + vec2<i32>(1, 1), vec2<i32>(0), mx), 0);
+    let c = mix(mix(c00, c10, t.x), mix(c01, c11, t.x), t.y);
+    var sky = c.rgb;
+    if (include_sun_disk && (u.light_mask & 1u) != 0u && u.sky_strength > 0.001 && u.sun_strength > 0.0) {
+        let cos_gamma = dot(rd, u.sun_dir);
+        if (cos_gamma >= u.sun_cos_half_angle) {
+            let solid_angle = TWO_PI * (1.0 - u.sun_cos_half_angle);
+            let mu = sqrt(max(0.0, (cos_gamma - u.sun_cos_half_angle) / max(1.0 - u.sun_cos_half_angle, 1e-6)));
+            sky += u.sun_color * (u.sun_strength * u.sky_strength * c.a * (0.45 + 0.55 * mu) / max(solid_angle, 1e-6));
+        }
+    }
+    return sky;
 }
 
 fn power_heuristic(pdf_a: f32, pdf_b: f32) -> f32 {
@@ -1984,6 +2022,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let cb_motion = (mode_bits & 2u) != 0u;
     let vol_density = max(u.pad_u1, 0.0);
 
+    // Split Static-Backdrop + Live-Weather Optimization:
+    // During live rain (standing still, no lightning flash), already-converged static pixels (~85% of screen!)
+    // only check if a 3D raindrop streak intersects them this frame; if not, they skip all 6 bounces -> 3-4x FPS!
+    if (water_dyn && rain_live && !cb_motion && wu.lightning_flash <= 0.01 && u.sample_count > 16u && n_acc >= 20u && !px_dyn) {
+        let g_depth = unpack2x16float(gbuf[px_idx].z).y;
+        let ndc_x0 = ((f32(gid.x) + 0.5) / f32(u.width)) * 2.0 - 1.0;
+        let ndc_y0 = 1.0 - ((f32(gid.y) + 0.5) / f32(u.height)) * 2.0;
+        let rd0 = normalize(u.cam_fwd + u.cam_right * (ndc_x0 * u.sensor_half_w) + u.cam_up * (ndc_y0 * u.sensor_half_h));
+        let rs0 = eval_rain_streaks(u.cam_pos, rd0, select(g_depth, 15.0, g_depth >= 99.0));
+        if (rs0.w < 0.5) { return; }
+    }
+
     // BlackSpace / SVGF Real-Time Checkerboard Path Tracing:
     // Inactive 50% pixels trace ONLY 1 fast primary ray for exact native-res G-Buffer (silhouettes + textures!)
     // and skip ALL shadow rays, GI bounces, and volumetrics -> ~1.9x higher real-time FPS at FULL native sharpness!
@@ -2012,8 +2062,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         var nrm = -rd;
         var dep = 100.0;
         var dem = 0u;
+        var gls = 0u;
         if (hit.mat_id == 0xFFFFFFFFu) {
-            alb = clamp(eval_nishita_sky(rd, true), vec3<f32>(0.0), vec3<f32>(1.0));
+            alb = clamp(sample_cloud_sky_primary(gid.xy, rd, true), vec3<f32>(0.0), vec3<f32>(1.0));
         } else {
             let mat = materials[hit.mat_id];
             var surf = eval_procedural_surface(mat, hit.pos, hit.ns, 0u);
@@ -2026,15 +2077,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             dep = min(hit.t, 100.0);
             let is_diff = mat.metallic < 0.4 && mat.transmission_weight < 0.4 && mat.emission_strength <= 0.0 && surf.roughness > 0.16;
             dem = select(0u, 1u, is_diff);
+            gls = select(0u, 4u, !is_diff && mat.transmission_weight < 0.4 && mat.emission_strength <= 0.0);
         }
         // Material-aware VRS: glossy/specular/glass pixels never drop below half-rate (no sparkle on polished floors)
         if (half_skip || dem != 0u) {
             accum_buf[px_idx] = vec4<f32>(0.0, 0.0, 0.0, -1.0); // Sentinel: temporal pass reconstructs from reprojected history!
             gbuf[px_idx] = vec4<u32>(
-                pack4x8unorm(vec4<f32>(alb, 1.0)),
+                pack4x8unorm(vec4<f32>(alb, 0.0)),
                 pack2x16float(vec2<f32>(nrm.x, nrm.y)),
                 pack2x16float(vec2<f32>(nrm.z, dep)),
-                dem,
+                dem | gls,
             );
             return;
         }
@@ -2046,7 +2098,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var first_normal = vec3<f32>(0.0, 1.0, 0.0);
     var first_depth = 100.0;
     var first_demod: u32 = 0u; // 1u = safe to albedo-demodulate in denoiser (diffuse walls/floors), 0u = raw sharp mirror/glass/sky!
-    var touched_water = false; // path interacted with the live water surface on bounce 0/1 this frame
+    var first_glossy: u32 = 0u; // 4u = glossy/wet/marble surface (virtual reflection reprojection + Reinhard glossy denoise!)
+    var first_refl_enc: f32 = 0.0;
+    var touched_water = false; // path interacted with the live water surface / rain / puddle ripples this frame
+    let max_b_eff = select(u.max_bounces, min(u.max_bounces, 4u), water_dyn && rain_live && !cb_motion && u.sample_count > 16u);
 
     for (var s = 0u; s < spp; s = s + 1u) {
         let cur_idx = prev_n + s;
@@ -2102,8 +2157,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let qmc_vol = qmc_bn(qmc_idx, 0x5BD1E995u, 0xC2B2AE35u, pxy, vec2<u32>(13u, 52u), vec2<u32>(49u, 27u), qrot);
         var vol_rad = vec3<f32>(0.0);
 
-        for (var bounce = 0u; bounce < u.max_bounces; bounce = bounce + 1u) {
+        for (var bounce = 0u; bounce < max_b_eff; bounce = bounce + 1u) {
             let hit = trace_scene(ro, rd, 1e20);
+            if (bounce == 1u && s == 0u && first_glossy != 0u) {
+                first_refl_enc = select(clamp(hit.t / (hit.t + 6.0), 0.02, 0.99), 0.98, hit.mat_id == 0xFFFFFFFFu);
+            }
 
             // Beer-Lambert absorption for the path segment travelled inside water
             if (in_water) {
@@ -2131,7 +2189,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
 
             if (hit.mat_id == 0xFFFFFFFFu) {
-                var sky_col = eval_nishita_sky_ex(rd, prev_was_specular, bounce, qmc_vol.y);
+                var sky_col = select(
+                    eval_nishita_sky_ex(rd, prev_was_specular, bounce, qmc_vol.y),
+                    sample_cloud_sky_primary(gid.xy, rd, prev_was_specular),
+                    bounce == 0u && u.aperture_radius <= 1e-5
+                );
                 let sky_contrib = clamp_indirect_contrib(throughput * sky_col, bounce, prev_was_specular && bounce <= 1u);
                 rad += sky_contrib;
                 if (cache_recording) { cache_rad += clamp_indirect_contrib(cache_tp * sky_col, bounce, false); }
@@ -2155,7 +2217,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 if (wr.rippling) { touched_water = true; }
             }
             if (!prev_was_specular && u.filter_glossy > 0.0 && mat.transmission_weight < 0.5) {
-                surf.roughness = max(surf.roughness, u.filter_glossy);
+                surf.roughness = max(surf.roughness, select(u.filter_glossy, max(u.filter_glossy, 0.34), bounce >= 1u));
             }
             let wo = -rd;
             if (dot(surf.normal, wo) < 0.02) { surf.normal = hit.ng; }
@@ -2167,6 +2229,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 // Safe to albedo-demodulate ONLY on diffuse architectural surfaces (NEVER chrome, glass, water, emissives, or mirrors!)
                 let is_diff = mat.metallic < 0.4 && mat.transmission_weight < 0.4 && mat.emission_strength <= 0.0 && surf.roughness > 0.16;
                 first_demod = select(0u, 1u, is_diff);
+                first_glossy = select(0u, 4u, !is_diff && mat.transmission_weight < 0.4 && mat.emission_strength <= 0.0);
             }
 
             if (mat.emission_strength > 0.0) {
@@ -2447,12 +2510,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     if (u.sample_count <= spp || cb_motion || accum_buf[px_idx].a < -0.5 || n_acc == 0u) {
         accum_buf[px_idx] = vec4<f32>(sample_radiance, sample_l2);
-        // Pack Albedo (RGBA8) + Normal & Depth (f16x4) + [demod | live-water | per-pixel N] (gbuf.w) in one 16-byte write!
+        // Pack Albedo + VirtualReflDist (RGBA8) + Normal & Depth (f16x4) + [demod | dyn | glossy | per-pixel N] (gbuf.w)
         gbuf[px_idx] = vec4<u32>(
-            pack4x8unorm(vec4<f32>(first_albedo, 1.0)),
+            pack4x8unorm(vec4<f32>(first_albedo, first_refl_enc)),
             pack2x16float(vec2<f32>(first_normal.x, first_normal.y)),
             pack2x16float(vec2<f32>(first_normal.z, first_depth)),
-            first_demod | select(0u, 2u, touched_water) | (spp << 8u),
+            first_demod | select(0u, 2u, touched_water) | first_glossy | (spp << 8u),
         );
     } else {
         // Per-pixel exact 1/N weight; live-water/rain/puddle pixels keep a short rolling window while animating
@@ -2464,16 +2527,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let w = f32(spp) / f32(n_new);
         accum_buf[px_idx] = vec4<f32>(mix(prev.rgb, sample_radiance, w), mix(prev.a, sample_l2, w));
         let pg = gbuf[px_idx];
-        let new_w = (pg.w & first_demod & 1u) | select(0u, 2u, touched_water) | (min(n_new, 0xFFFFFFu) << 8u);
+        let new_w = (pg.w & first_demod & 1u) | select(0u, 2u, touched_water) | first_glossy | (min(n_new, 0xFFFFFFu) << 8u);
         if (u.sample_count <= 4u * spp) {
-            let pa = unpack4x8unorm(pg.x).rgb;
+            let pa4 = unpack4x8unorm(pg.x);
             let pxy = unpack2x16float(pg.y);
             let pzd = unpack2x16float(pg.z);
-            let na = mix(pa, first_albedo, 0.25);
+            let na = mix(pa4.rgb, first_albedo, 0.25);
+            let nr = mix(pa4.a, first_refl_enc, 0.25);
             let nn = normalize(mix(vec3<f32>(pxy.x, pxy.y, pzd.x), first_normal, 0.25));
             let nd = mix(pzd.y, first_depth, 0.25);
             gbuf[px_idx] = vec4<u32>(
-                pack4x8unorm(vec4<f32>(na, 1.0)),
+                pack4x8unorm(vec4<f32>(na, nr)),
                 pack2x16float(vec2<f32>(nn.x, nn.y)),
                 pack2x16float(vec2<f32>(nn.z, nd)),
                 new_w,

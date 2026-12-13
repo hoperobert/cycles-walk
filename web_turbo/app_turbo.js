@@ -247,12 +247,13 @@ async function main() {
 
   // 3. Compile TURBO WGSL shaders (PathTrace + SVGF Temporal Reprojection + On-Chip SRAM Denoise + OCIO Display)
   setStatus('Compiling Turbo SVGF-RT + vMF + f16 WGSL pipelines...');
-  const [ptWgsl, tmpWgsl, dnWgsl, dispWgsl, waterWgsl] = await Promise.all([
+  const [ptWgsl, tmpWgsl, dnWgsl, dispWgsl, waterWgsl, cloudWgsl] = await Promise.all([
     loadText('../shaders_turbo/pathtrace_turbo.wgsl'),
     loadText('../shaders_turbo/temporal_turbo.wgsl'),
     loadText('../shaders_turbo/denoise_turbo.wgsl'),
     loadText('../shaders_turbo/display_turbo.wgsl'),
     loadText('../shaders_turbo/water_sim_turbo.wgsl'),
+    loadText('../shaders_turbo/clouds_turbo.wgsl'),
   ]);
 
   const lutSampler = device.createSampler({
@@ -271,6 +272,8 @@ async function main() {
   const dispModule = device.createShaderModule({ label: 'display_turbo.wgsl',   code: dispWgsl });
   const waterModule = device.createShaderModule({ label: 'water_sim_turbo.wgsl', code: waterWgsl });
   const waterPipeline = device.createComputePipeline({ layout: 'auto', compute: { module: waterModule, entryPoint: 'main' } });
+  const cloudModule = device.createShaderModule({ label: 'clouds_turbo.wgsl', code: cloudWgsl });
+  const cloudPipeline = device.createComputePipeline({ layout: 'auto', compute: { module: cloudModule, entryPoint: 'main' } });
 
   const ptPipeline     = device.createComputePipeline({ layout: 'auto', compute: { module: ptModule, entryPoint: 'main' } });
   const tmpPipeline    = device.createComputePipeline({ layout: 'auto', compute: { module: tmpModule, entryPoint: 'main' } });
@@ -358,6 +361,7 @@ async function main() {
     lightning: false,
     lightningFlash: 0.0,
     nextLightningAt: performance.now() + 3800,
+    cloudsDirty: true,
   };
 
   function applyFogPreset(lvl) {
@@ -540,6 +544,7 @@ async function main() {
   // Packed Turbo + SVGF Ping-Pong Temporal Buffers:
   //   accumBuf (16B) + 2x gBuf (32B) + 2x histBuf (32B) + 2x f16 Denoise (16B)
   let accumBuf, gBufs = [null, null], histBufs = [null, null], dnAF16Buf, dnBF16Buf;
+  let cloudTex = null, cloudView = null, cloudBG = null, cloudW = 64, cloudH = 64;
   let ptBGs = [null, null], tmpBGs = [null, null];
   let dnHDirectBGs = [null, null], dnHTempBGs = [null, null];
   let dnCopyDirectBG = null, dnCopyTempBGs = [null, null];
@@ -571,6 +576,7 @@ async function main() {
           { binding: 9, resource: waterViewB },
           { binding: 10, resource: { buffer: waterUniBuf } },
           { binding: 11, resource: bnView },
+          { binding: 12, resource: cloudView },
         ],
       });
     }
@@ -620,6 +626,7 @@ async function main() {
       gBufs[0].destroy(); gBufs[1].destroy();
       histBufs[0].destroy(); histBufs[1].destroy();
       dnAF16Buf.destroy(); dnBF16Buf.destroy();
+      if (cloudTex) cloudTex.destroy();
     }
     const pxCount = w * h;
     accumBuf    = device.createBuffer({ label: 'AccumF32',    size: pxCount * 16, usage: GPUBufferUsage.STORAGE });
@@ -629,6 +636,25 @@ async function main() {
     histBufs[1] = device.createBuffer({ label: 'HistHdr1',    size: pxCount * 16, usage: GPUBufferUsage.STORAGE });
     dnAF16Buf   = device.createBuffer({ label: 'DenoiseAF16', size: pxCount * 8,  usage: GPUBufferUsage.STORAGE });
     dnBF16Buf   = device.createBuffer({ label: 'DenoiseBF16', size: pxCount * 8,  usage: GPUBufferUsage.STORAGE });
+
+    cloudW = Math.max(32, Math.ceil(w / 2));
+    cloudH = Math.max(32, Math.ceil(h / 2));
+    cloudTex = device.createTexture({
+      label: 'QuarterResClouds',
+      size: [cloudW, cloudH],
+      format: 'rgba16float',
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING,
+    });
+    cloudView = cloudTex.createView();
+    cloudBG = device.createBindGroup({
+      layout: cloudPipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: ptUniformBuf } },
+        { binding: 1, resource: { buffer: waterUniBuf } },
+        { binding: 2, resource: cloudView },
+      ],
+    });
+    weather.cloudsDirty = true;
 
     rebuildPtBG();
 
@@ -782,9 +808,9 @@ async function main() {
     });
   });
 
-  function resetAccum() { state.sampleCount = 0; state.temporalValid = false; state.needsDisplayRefresh = true; }
+  function resetAccum() { state.sampleCount = 0; state.temporalValid = false; weather.cloudsDirty = true; state.needsDisplayRefresh = true; }
   function invalidateGiCache() { state.cacheDirty = true; resetAccum(); }
-  function markCameraMotion() { state.sampleCount = 0; state.lastMoveAt = performance.now(); state.needsDisplayRefresh = true; }
+  function markCameraMotion() { state.sampleCount = 0; state.lastMoveAt = performance.now(); weather.cloudsDirty = true; state.needsDisplayRefresh = true; }
   function touchDisplay() { state.needsDisplayRefresh = true; }
   if (state.viewTransform === 1) ensurePbrLut();
 
@@ -1434,6 +1460,17 @@ async function main() {
     const wgY = Math.ceil(rh / 8);
 
     if (traceRays) {
+      // Quarter-Res 16-step Volumetric Cloud Pass (runs on move/change, or every 4th frame during live rain -> 0.00ms when still!)
+      const rainCloudTick = (weather.rain > 0.02 || weather.lightning) && ((state.frameIndex & 3) === 0);
+      if (weather.cloudsDirty || state.inMotionMode || weather.lightningFlash > 0.005 || rainCloudTick) {
+        const pc = enc.beginComputePass();
+        pc.setPipeline(cloudPipeline);
+        pc.setBindGroup(0, cloudBG);
+        pc.dispatchWorkgroups(Math.ceil(cloudW / 8), Math.ceil(cloudH / 8), 1);
+        pc.end();
+        weather.cloudsDirty = false;
+      }
+
       const p1 = enc.beginComputePass();
       p1.setPipeline(ptPipeline);
       p1.setBindGroup(0, ptBGs[slot]);
