@@ -147,33 +147,33 @@ fn main(
     var best_fb_d = 1e30;
     var refl_sum = 0.0;
     var refl_w = 0.0;
-    let rad = select(1, 2, tu.mode == 1u);
+    // 3x3 (9 taps) on glossy puddles & sky -> 2.8x faster SRAM loop! Skip entirely on active sky pixels!
+    let rad = select(1, 2, tu.mode == 1u && !is_sky && !cg.is_glossy);
 
-    for (var dy = -rad; dy <= rad; dy = dy + 1) {
-        let row_sh = (ly + dy) * 12;
-        for (var dx = -rad; dx <= rad; dx = dx + 1) {
-            let s_slot = u32(row_sh + lx + dx);
-            let na = sh_acc[s_slot];
-            if (na.a < -0.5) { continue; } // Skip inactive checkerboard neighbors
-            let ng = unpack_g(sh_gb[s_slot]);
-            let nv = to_space(max(na.rgb, vec3<f32>(0.0)), ng.albedo, ng.demod, ng.is_glossy);
+    if (!is_sky || is_inactive_cb) {
+        for (var dy = -rad; dy <= rad; dy = dy + 1) {
+            let row_sh = (ly + dy) * 12;
+            for (var dx = -rad; dx <= rad; dx = dx + 1) {
+                let s_slot = u32(row_sh + lx + dx);
+                let na = sh_acc[s_slot];
+                if (na.a < -0.5) { continue; } // Skip inactive checkerboard neighbors
+                let ng = unpack_g(sh_gb[s_slot]);
+                let nv = to_space(max(na.rgb, vec3<f32>(0.0)), ng.albedo, ng.demod, ng.is_glossy);
 
-            let dd = abs(cg.depth - ng.depth);
-            let alb_d2 = dot(cg.albedo - ng.albedo, cg.albedo - ng.albedo);
-            let manh = abs(dx) + abs(dy);
-            let fb_cost = dd + f32(manh) * 0.04 + select(alb_d2 * 4.0, 0.0, cg.demod != 0u);
-            if (fb_cost < best_fb_d) {
-                best_fb_d = fb_cost;
-                best_fb = nv;
-            }
+                let dd = abs(cg.depth - ng.depth);
+                let alb_d2 = dot(cg.albedo - ng.albedo, cg.albedo - ng.albedo);
+                let manh = abs(dx) + abs(dy);
+                let fb_cost = dd + f32(manh) * 0.04 + select(alb_d2 * 4.0, 0.0, cg.demod != 0u);
+                if (fb_cost < best_fb_d) {
+                    best_fb_d = fb_cost;
+                    best_fb = nv;
+                }
 
-            if (ng.demod != cg.demod || ng.is_glossy != cg.is_glossy) { continue; }
-            if (cg.demod == 0u && alb_d2 > 0.12) { continue; }
-            let ndot = max(dot(cg.normal, ng.normal), 0.0);
-            let d_lim = max(0.14 * cg.depth, 0.14);
-            if (ndot > 0.78 && dd < d_lim) {
-                // Glossy mirror puddles use tight 3x3 stats (|dx|<=1,|dy|<=1) so crisp reflected neon lines don't smear!
-                if (!cg.is_glossy || (abs(dx) <= 1 && abs(dy) <= 1)) {
+                if (ng.demod != cg.demod || ng.is_glossy != cg.is_glossy) { continue; }
+                if (cg.demod == 0u && alb_d2 > 0.12) { continue; }
+                let ndot = max(dot(cg.normal, ng.normal), 0.0);
+                let d_lim = max(0.14 * cg.depth, 0.14);
+                if (ndot > 0.78 && dd < d_lim) {
                     m1 += nv;
                     m2 += nv * nv;
                     stat_cnt += 1.0;
@@ -182,15 +182,15 @@ fn main(
                         refl_sum += ng.refl_enc * rw;
                         refl_w += rw;
                     }
-                }
 
-                // Tight distance-weighted Gaussian falloff (extra-tight on glossy/emissive to prevent any disocclusion smear!)
-                let dist_k = select(1.85, 0.85, cg.demod != 0u);
-                let dist_w = exp(-f32(dx * dx + dy * dy) * dist_k);
-                let w_alb = select(exp(-alb_d2 / (2.0 * 0.10 * 0.10)), 1.0, cg.demod != 0u);
-                let bw = dist_w * w_alb * pow12(ndot) * exp(-dd / max(0.06 * cg.depth, 0.06));
-                sp_sum += nv * bw;
-                sp_w += bw;
+                    // Tight distance-weighted Gaussian falloff (extra-tight on glossy/emissive to prevent any disocclusion smear!)
+                    let dist_k = select(1.85, 0.85, cg.demod != 0u);
+                    let dist_w = exp(-f32(dx * dx + dy * dy) * dist_k);
+                    let w_alb = select(exp(-alb_d2 / (2.0 * 0.10 * 0.10)), 1.0, cg.demod != 0u);
+                    let bw = dist_w * w_alb * pow12(ndot) * exp(-dd / max(0.06 * cg.depth, 0.06));
+                    sp_sum += nv * bw;
+                    sp_w += bw;
+                }
             }
         }
     }

@@ -516,7 +516,7 @@ fn fast_fbm2_2d(p: vec2<f32>) -> f32 {
 
 // Analytic multi-octave wind-wave height field h(x,z) = sum A_i sin(k_i.d_i.p + phi_i)
 // Precomputed wavevectors k*d, slopes s*d, & Laplacian coeffs -> eliminates 12 trig ops + 6 divs per call!
-fn water_wave_field(p: vec2<f32>, octaves: u32) -> vec4<f32> {
+fn water_wave_field_aa(p: vec2<f32>, octaves: u32, hf_fade: f32) -> vec4<f32> {
     let kd = array<vec2<f32>, 6>(
         vec2<f32>( 3.159240,   0.977267),
         vec2<f32>(-2.058332,   5.165333),
@@ -540,12 +540,17 @@ fn water_wave_field(p: vec2<f32>, octaves: u32) -> vec4<f32> {
     var lap = 0.0;
     var var_l = 0.0;
     for (var i = 0u; i < octaves; i = i + 1u) {
+        let att = select(1.0, hf_fade, i >= 4u);
         let ph = dot(kd[i], p) + phs[i];
-        g += sd[i] * cos(ph);
-        lap -= sk[i] * sin(ph);
-        var_l += vl[i];
+        g += sd[i] * (att * cos(ph));
+        lap -= sk[i] * (att * sin(ph));
+        var_l += vl[i] * (att * att);
     }
     return vec4<f32>(g, lap, var_l);
+}
+
+fn water_wave_field(p: vec2<f32>, octaves: u32) -> vec4<f32> {
+    return water_wave_field_aa(p, octaves, 1.0);
 }
 
 fn water_sim_uv(pos: vec3<f32>) -> vec2<f32> {
@@ -627,7 +632,7 @@ fn eval_procedural_surface(mat: Material, pos: vec3<f32>, ng: vec3<f32>, bounce:
         let panel_size = select(vec2<f32>(1.50, 0.90), vec2<f32>(1.30, 2.40), pt == 1u);
         let cell = floor(uv / panel_size);
         let local = fract(uv / panel_size) * panel_size;
-        let panel_hash = fract(sin(dot(cell, vec2<f32>(127.1, 311.7))) * 43758.5453);
+        let panel_hash = vhash2(vec2<i32>(cell));
         let batch_tint = mix(0.91, 1.08, panel_hash);
         let macro_n = fast_fbm2_2d(uv * 0.42 + vec2<f32>(panel_hash * 3.1, panel_hash * 1.7));
         let mottle_s = select(0.28, 0.46, pt == 1u);
@@ -669,7 +674,7 @@ fn eval_procedural_surface(mat: Material, pos: vec3<f32>, ng: vec3<f32>, bounce:
         let tile = 2.60;
         let cell = floor(uv / tile);
         let local = fract(uv / tile) * tile;
-        let tile_hash = fract(sin(dot(cell, vec2<f32>(91.7, 269.5))) * 43758.5453);
+        let tile_hash = vhash2(vec2<i32>(cell) + vec2<i32>(19, 47));
         let macro_n = fast_fbm2_2d(uv * 0.52 + vec2<f32>(tile_hash * 2.5, tile_hash * 1.3));
         var tone = mix(0.91, 1.09, tile_hash) * mix(0.78, 1.20, macro_n);
         let seam = smoothstep(0.0, 0.008, min(local.x, tile - local.x)) * smoothstep(0.0, 0.008, min(local.y, tile - local.y));
@@ -738,7 +743,7 @@ fn eval_procedural_surface(mat: Material, pos: vec3<f32>, ng: vec3<f32>, bounce:
         let ts = 0.22;
         let cell = floor(uv / ts);
         let local = fract(uv / ts) * ts;
-        let h = fract(sin(dot(cell, vec2<f32>(127.1, 311.7))) * 43758.5453);
+        let h = vhash2(vec2<i32>(cell));
         let dx = min(local.x, ts - local.x);
         let dy = min(local.y, ts - local.y);
         let grout = smoothstep(0.004, 0.009, dx) * smoothstep(0.004, 0.009, dy);
@@ -752,14 +757,19 @@ fn eval_procedural_surface(mat: Material, pos: vec3<f32>, ng: vec3<f32>, bounce:
     }
 
     if (pt == 10u) {
-        // Physically-layered water surface: multi-octave directional wind waves (analytic)
+        // Physically-layered water surface w/ Toksvig distance-filtered micro-normal AA (zero distant sparkle!)
         // + live GPU height-field solver ripples (wading, rain, splashes).
         let oct = select(3u, 6u, bounce == 0u);
-        let wf = water_wave_field(vec2<f32>(pos.x, pos.z), oct);
+        let cam_d2 = dot(u.cam_pos - pos, u.cam_pos - pos);
+        let hf_fade = select(1.0, 1.0 / (1.0 + cam_d2 * 0.025), bounce == 0u);
+        let wf = water_wave_field_aa(vec2<f32>(pos.x, pos.z), oct, hf_fade);
         let sim = water_sim_slope(pos);
         let gx = wf.x + sim.x;
         let gz = wf.y + sim.y;
         out.normal = normalize(ng + tangent * (-gx) * sign(ng.y + 1e-4) + bitangent * (-gz) * sign(ng.y + 1e-4));
+        if (bounce == 0u && hf_fade < 0.95) {
+            out.roughness = max(out.roughness, sqrt(clamp((1.0 - hf_fade) * 0.0022, 0.0, 0.035)));
+        }
         return out;
     }
 
@@ -816,7 +826,7 @@ fn eval_procedural_surface(mat: Material, pos: vec3<f32>, ng: vec3<f32>, bounce:
         let col = floor(bx);
         let lx = fract(bx) * bw;
         let ly = fract(uv.y / bh) * bh;
-        let h = fract(sin(dot(vec2<f32>(col, row), vec2<f32>(127.1, 311.7))) * 43758.5453);
+        let h = vhash2(vec2<i32>(i32(col), i32(row)));
         let dx = min(lx, bw - lx);
         let dy = min(ly, bh - ly);
         let mortar = smoothstep(0.008, 0.020, dx) * smoothstep(0.008, 0.020, dy);
@@ -844,7 +854,7 @@ fn eval_procedural_surface(mat: Material, pos: vec3<f32>, ng: vec3<f32>, bounce:
         let col = floor(bx);
         let lx = fract(bx) * bw;
         let ly = fract(uv.y / bh) * bh;
-        let h = fract(sin(dot(vec2<f32>(col, row), vec2<f32>(91.7, 269.5))) * 43758.5453);
+        let h = vhash2(vec2<i32>(i32(col), i32(row)) + vec2<i32>(31, 73));
         let joint = smoothstep(0.008, 0.022, min(lx, bw - lx)) * smoothstep(0.008, 0.022, min(ly, bh - ly));
         let puddle_n = fast_fbm2_2d(pos.xz * 0.44 + vec2<f32>(2.1, 5.7));
         let puddle = smoothstep(0.47, 0.62, puddle_n);
@@ -864,7 +874,7 @@ fn eval_procedural_surface(mat: Material, pos: vec3<f32>, ng: vec3<f32>, bounce:
         let col = floor(bx);
         let lx = fract(bx) * bw;
         let ly = fract(uv.y / bh) * bh;
-        let h = fract(sin(dot(vec2<f32>(col, row), vec2<f32>(127.1, 311.7))) * 43758.5453);
+        let h = vhash2(vec2<i32>(i32(col), i32(row)));
         let seam = smoothstep(0.004, 0.011, min(lx, bw - lx)) * smoothstep(0.004, 0.011, min(ly, bh - ly));
         let strata = fast_fbm2(vec3<f32>(pos.x * 0.85, pos.y * 5.2, pos.z * 0.85) + vec3<f32>(h * 2.4));
         let pore = smoothstep(0.70, 0.86, fast_noise3(vec3<f32>(pos.x * 7.0, pos.y * 22.0, pos.z * 7.0)));
@@ -884,7 +894,7 @@ fn eval_procedural_surface(mat: Material, pos: vec3<f32>, ng: vec3<f32>, bounce:
         let col = floor(bx);
         let lx = fract(bx) * bw;
         let ly = fract(uv.y / bh) * bh;
-        let h = fract(sin(dot(vec2<f32>(col, row), vec2<f32>(91.7, 269.5))) * 43758.5453);
+        let h = vhash2(vec2<i32>(i32(col), i32(row)) + vec2<i32>(31, 73));
         let dx = min(lx, bw - lx);
         let dy = min(ly, bh - ly);
         let joint = smoothstep(0.005, 0.014, dx) * smoothstep(0.005, 0.014, dy);
@@ -983,7 +993,7 @@ fn eval_procedural_surface(mat: Material, pos: vec3<f32>, ng: vec3<f32>, bounce:
         let ph = 2.80;
         let cell = floor(vec2<f32>(uv.x / pw, uv.y / ph));
         let local = vec2<f32>(fract(uv.x / pw) * pw, fract(uv.y / ph) * ph);
-        let h = fract(sin(dot(cell, vec2<f32>(127.1, 311.7))) * 43758.5453);
+        let h = vhash2(vec2<i32>(cell));
         let dx = min(local.x, pw - local.x);
         let dy = min(local.y, ph - local.y);
         let seam = smoothstep(0.008, 0.022, dx) * smoothstep(0.008, 0.022, dy);
@@ -1652,8 +1662,15 @@ fn estimate_light_weight(L: Light, surf_n: vec3<f32>, hit_ng: vec3<f32>, ro: vec
 }
 
 fn eval_single_light(L: Light, mat: Material, surf: SurfaceEval, hit: Hit, wo: vec3<f32>, ro: vec3<f32>, use_qmc: bool, qmc_uv: vec2<f32>, seed: ptr<function, u32>) -> vec3<f32> {
-    let r1 = select(rand_f32(seed), qmc_uv.x, use_qmc);
-    let r2 = select(rand_f32(seed), qmc_uv.y, use_qmc);
+    var r1: f32;
+    var r2: f32;
+    if (use_qmc) {
+        r1 = qmc_uv.x;
+        r2 = qmc_uv.y;
+    } else {
+        r1 = rand_f32(seed);
+        r2 = rand_f32(seed);
+    }
     if (L.light_type == 0u) {
         let sample_p = L.position + L.u_axis * (2.0 * r1 - 1.0) + L.v_axis * (2.0 * r2 - 1.0);
         let to_l = sample_p - ro;
@@ -1748,10 +1765,17 @@ fn sample_direct_lighting_turbo(
     let ro = hit.pos + hit.ng * (EPS * 2.5);
     let underwater = uw_depth > 0.0;
 
-    // 1. Sun Disk NEE (with QMC on bounce 0)
+    // 1. Sun Disk NEE (with QMC on bounce 0 — short-circuit avoids wasted rand_f32 calls!)
     if ((u.light_mask & 1u) != 0u && u.sun_strength > 0.0) {
-        let u1 = select(rand_f32(seed), qmc_sun.x, bounce == 0u);
-        let u2 = select(rand_f32(seed), qmc_sun.y, bounce == 0u);
+        var u1: f32;
+        var u2: f32;
+        if (bounce == 0u) {
+            u1 = qmc_sun.x;
+            u2 = qmc_sun.y;
+        } else {
+            u1 = rand_f32(seed);
+            u2 = rand_f32(seed);
+        }
         let cos_theta = mix(u.sun_cos_half_angle, 1.0, u1);
         let sin_theta = sqrt(max(0.0, 1.0 - cos_theta * cos_theta));
         let phi = TWO_PI * u2;
@@ -2186,9 +2210,9 @@ fn apply_weather_wetness(mat: Material, surf_in: SurfaceEval, hit: Hit, check_sk
             if (wu.rain_intensity > 0.05 && puddle > 0.18) {
                 let cell_sz = 0.46;
                 let p_xz = vec2<f32>(hit.pos.x, hit.pos.z) / cell_sz;
-                let cid = floor(p_xz);
-                let h1 = fract(sin(dot(cid, vec2<f32>(127.1, 311.7))) * 43758.5453);
-                let h2 = fract(sin(dot(cid, vec2<f32>(269.5, 183.3))) * 43758.5453);
+                let cid = vec2<i32>(floor(p_xz));
+                let h1 = vhash2(cid);
+                let h2 = vhash2(cid + vec2<i32>(57, 131));
                 let phase = fract(wu.cloud_time * (1.15 + 0.55 * h1) + h2);
                 let center = vec2<f32>(0.22 + 0.56 * h1, 0.22 + 0.56 * h2);
                 let dv = fract(p_xz) - center;
@@ -2241,10 +2265,10 @@ fn eval_rain_streaks(ro: vec3<f32>, rd: vec3<f32>, t_hit: f32) -> vec4<f32> {
         // Flat vertical plane coordinates -> 100% straight cinema rain streaks (never curved arcs!)
         let f = freqs[i];
         let gx = (dot(p, horiz) - wind_lat * p.y) * f;
-        let col_id = floor(gx);
+        let col_id = i32(floor(gx));
         let cell_x = fract(gx) - 0.5;
-        let h_col = fract(sin(col_id * 127.1 + f32(i) * 311.7) * 43758.5453);
-        let h_col2 = fract(sin(col_id * 269.5 + f32(i) * 183.3) * 43758.5453);
+        let h_col = vhash2(vec2<i32>(col_id, i32(i) * 97 + 13));
+        let h_col2 = vhash2(vec2<i32>(col_id + 409, i32(i) * 193 + 71));
         if (h_col > mix(0.08, 0.52, r_int)) { continue; }
         let jitter_x = (h_col2 - 0.5) * 0.72;
         let dx = abs(cell_x - jitter_x);
@@ -2252,8 +2276,8 @@ fn eval_rain_streaks(ro: vec3<f32>, rd: vec3<f32>, t_hit: f32) -> vec4<f32> {
         if (dx > streak_w) { continue; }
         let gy = (p.y + wu.cloud_time * speeds[i] + h_col2 * 19.0) * 0.72;
         let fy = fract(gy);
-        let drop_id = floor(gy);
-        let h_drop = fract(sin(col_id * 91.7 + drop_id * 419.2 + f32(i) * 57.1) * 43758.5453);
+        let drop_id = i32(floor(gy));
+        let h_drop = vhash(vec3<i32>(col_id, drop_id, i32(i) * 53 + 7));
         if (h_drop > mix(0.16, 0.64, r_int)) { continue; }
         let v_len = mix(0.18, 0.36, h_col);
         if (fy > v_len) { continue; }
@@ -2496,7 +2520,10 @@ fn main(
         // Progressive Unbiased Annealing: 100% cache acceleration during motion & early settle,
         // smoothly annealing to 100% pure unbiased multi-bounce path tracing by 64 SPP!
         let p_cache_anneal = clamp(1.0 - f32(cur_idx) / 64.0, 0.0, 1.0);
-        let qmc_vol = qmc_bn(qmc_idx, 0x5BD1E995u, 0xC2B2AE35u, pxy, vec2<u32>(13u, 52u), vec2<u32>(49u, 27u), qrot);
+        var qmc_vol = vec2<f32>(0.5, 0.5);
+        if (vol_density > 0.0004 || wu.cloud_coverage > 0.01) {
+            qmc_vol = qmc_bn(qmc_idx, 0x5BD1E995u, 0xC2B2AE35u, pxy, vec2<u32>(13u, 52u), vec2<u32>(49u, 27u), qrot);
+        }
         var vol_rad = vec3<f32>(0.0);
 
         for (var bounce = 0u; bounce < max_b_eff; bounce = bounce + 1u) {
@@ -2576,6 +2603,7 @@ fn main(
             }
             if (!prev_was_specular && u.filter_glossy > 0.0 && mat.transmission_weight < 0.5) {
                 surf.roughness = max(surf.roughness, select(u.filter_glossy, max(u.filter_glossy, 0.34), bounce >= 1u));
+                mat.coat_roughness = max(mat.coat_roughness, u.filter_glossy);
             }
             let wo = -rd;
             if (dot(surf.normal, wo) < 0.02) { surf.normal = hit.ng; }
@@ -2658,11 +2686,16 @@ fn main(
                 b0_slot = cache_find_or_alloc(hit.pos, hit.ng);
             }
 
-            // Owen-Scrambled 2D Blue-Noise Sobol QMC for direct sun & dominant area/point lights (silky shadows in 2-4 SPP!)
-            let qmc_sun = qmc_bn(qmc_idx, 0x27D4EB2Fu, 0x165667B1u, pxy, vec2<u32>(21u, 5u), vec2<u32>(3u, 44u), qrot);
+            // Owen-Scrambled 2D Blue-Noise Sobol QMC strictly on Bounce 0 (skips 12+ wasted Sobol/BN fetches on bounces 1..4!)
+            var qmc_sun = vec2<f32>(0.5, 0.5);
             var qmc_l = vec2<f32>(0.5, 0.5);
-            if (bounce == 0u && u.num_lights > 0u) {
-                qmc_l = qmc_bn(qmc_idx, 0x3C6EF372u, 0xA54FF53Au, pxy, vec2<u32>(43u, 19u), vec2<u32>(7u, 53u), qrot);
+            if (bounce == 0u) {
+                if ((u.light_mask & 1u) != 0u && u.sun_strength > 0.0) {
+                    qmc_sun = qmc_bn(qmc_idx, 0x27D4EB2Fu, 0x165667B1u, pxy, vec2<u32>(21u, 5u), vec2<u32>(3u, 44u), qrot);
+                }
+                if (u.num_lights > 0u) {
+                    qmc_l = qmc_bn(qmc_idx, 0x3C6EF372u, 0xA54FF53Au, pxy, vec2<u32>(43u, 19u), vec2<u32>(7u, 53u), qrot);
+                }
             }
             var direct = sample_direct_lighting_turbo(mat, surf, hit, wo, bounce, qmc_sun, qmc_l, b0_slot, cb_motion, select(-1.0, water_y - hit.pos.y, in_water), water_sigma, &seed);
             if (bounce == 0u && u.clamp_indirect > 0.0) {
@@ -2682,16 +2715,20 @@ fn main(
             let trans = clamp(mat.transmission_weight, 0.0, 1.0);
             let coat_w = clamp(mat.coat_weight, 0.0, 1.0);
 
-            // Blue-noise stratified lobe selection on bounce 0 -> eliminates clumpy salt-and-pepper dot noise!
+            // Blue-noise stratified lobe & BSDF sampling strictly on bounce 0 (eliminates 8+ wasted Sobol/BN ops on indirect bounces!)
             var rnd_lobe: f32;
+            var u1: f32;
+            var u2: f32;
             if (bounce == 0u) {
                 rnd_lobe = fract(bn_val(pxy, vec2<u32>(17u, 41u)) + f32(qmc_idx) * 0.61803398875 + qrot.x);
+                let qmc_bsdf = qmc_bn(qmc_idx, 0x94D049BBu, 0xBF58476Du, pxy, vec2<u32>(58u, 33u), vec2<u32>(29u, 61u), qrot);
+                u1 = qmc_bsdf.x;
+                u2 = qmc_bsdf.y;
             } else {
                 rnd_lobe = rand_f32(&seed);
+                u1 = rand_f32(&seed);
+                u2 = rand_f32(&seed);
             }
-            let qmc_bsdf = qmc_bn(qmc_idx, 0x94D049BBu, 0xBF58476Du, pxy, vec2<u32>(58u, 33u), vec2<u32>(29u, 61u), qrot);
-            let u1 = select(rand_f32(&seed), qmc_bsdf.x, bounce == 0u);
-            let u2 = select(rand_f32(&seed), qmc_bsdf.y, bounce == 0u);
 
             var bsdf_w = vec3<f32>(1.0);
             var start_guide_here = false;
@@ -2766,7 +2803,13 @@ fn main(
                             F_col = eval_thin_film_fresnel(cos_i, 1.0, mat.thin_film_ior, eta_mat, mat.thin_film_thickness);
                         }
                         let p_refl = clamp(max(F_col.x, max(F_col.y, F_col.z)), 0.04, 1.0);
-                        if (rand_f32(&seed) < p_refl) {
+                        var u_fres: f32;
+                        if (bounce == 0u) {
+                            u_fres = fract(bn_val(pxy, vec2<u32>(31u, 13u)) + f32(qmc_idx) * 0.38196601125 + qrot.y);
+                        } else {
+                            u_fres = rand_f32(&seed);
+                        }
+                        if (u_fres < p_refl) {
                             rd = normalize(reflect(-wo, h_world));
                             ro = hit.pos + hit.ng * (EPS * 2.5);
                             bsdf_w *= (F_col / p_refl) * base_coat_att;

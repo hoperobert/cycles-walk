@@ -4,7 +4,7 @@
 // paired with Online GPU vMF Path Guiding, World-Space GI Cache, Sobol-Burley QMC,
 // Multiscatter GGX, packed f16/u8 G-Buffer & HDR buffers, 2-pass separable denoiser, & FidelityFX CAS!
 
-import { TURBO_EXTRA_LEVELS, TurboExtraWorldController } from './scenes_turbo.js?v=28';
+import { TURBO_EXTRA_LEVELS, TurboExtraWorldController } from './scenes_turbo.js?v=29';
 
 const VIEW_NAMES = [
   'AgX (Blender 5.3)',
@@ -258,7 +258,7 @@ async function main() {
 
   // 3. Compile TURBO WGSL shaders (PathTrace + SVGF Temporal Reprojection + On-Chip SRAM Denoise + OCIO Display)
   setStatus('Compiling Turbo SVGF-RT + vMF + f16 WGSL pipelines...');
-  const SHADER_VER = 'v=28';
+  const SHADER_VER = 'v=29';
   const [ptWgsl, tmpWgsl, dnWgsl, dispWgsl, waterWgsl, cloudWgsl] = await Promise.all([
     loadText(`../shaders_turbo/pathtrace_turbo.wgsl?${SHADER_VER}`),
     loadText(`../shaders_turbo/temporal_turbo.wgsl?${SHADER_VER}`),
@@ -292,8 +292,6 @@ async function main() {
   const dnCopyPipeline    = device.createComputePipeline({ layout: 'auto', compute: { module: dnModule, entryPoint: 'pass_copy' } });
   const dnHPipeline       = device.createComputePipeline({ layout: 'auto', compute: { module: dnModule, entryPoint: 'pass_h' } });
   const dnVPipeline       = device.createComputePipeline({ layout: 'auto', compute: { module: dnModule, entryPoint: 'pass_v' } });
-  const dnAtrousHPipeline = device.createComputePipeline({ layout: 'auto', compute: { module: dnModule, entryPoint: 'pass_atrous_h' } });
-  const dnAtrousVPipeline = device.createComputePipeline({ layout: 'auto', compute: { module: dnModule, entryPoint: 'pass_atrous_v' } });
   const dispPipeline = device.createRenderPipeline({
     layout: 'auto',
     vertex: { module: dispModule, entryPoint: 'vs_main' },
@@ -574,7 +572,7 @@ async function main() {
   let ptBGs = [null, null], tmpBGs = [null, null];
   let dnHDirectBGs = [null, null], dnHTempBGs = [null, null];
   let dnCopyDirectBG = null, dnCopyTempBGs = [null, null];
-  let dnVBGs = [null, null], dnAtrousHBGs = [null, null], dnAtrousVBGs = [null, null], dispBG = null;
+  let dnVBGs = [null, null], dispBG = null;
   let histPing = 0;
   let lastRenderedSlot = 0;
   let lastUsedTemporal = false;
@@ -735,24 +733,6 @@ async function main() {
       });
       dnVBGs[p] = device.createBindGroup({
         layout: dnVPipeline.getBindGroupLayout(0),
-        entries: [
-          { binding: 0, resource: { buffer: dnUniformBuf } },
-          { binding: 2, resource: { buffer: gBufs[p] } },
-          { binding: 3, resource: { buffer: dnBF16Buf } },
-          { binding: 4, resource: { buffer: dnAF16Buf } },
-        ],
-      });
-      dnAtrousHBGs[p] = device.createBindGroup({
-        layout: dnAtrousHPipeline.getBindGroupLayout(0),
-        entries: [
-          { binding: 0, resource: { buffer: dnUniformBuf } },
-          { binding: 2, resource: { buffer: gBufs[p] } },
-          { binding: 3, resource: { buffer: dnAF16Buf } },
-          { binding: 4, resource: { buffer: dnBF16Buf } },
-        ],
-      });
-      dnAtrousVBGs[p] = device.createBindGroup({
-        layout: dnAtrousVPipeline.getBindGroupLayout(0),
         entries: [
           { binding: 0, resource: { buffer: dnUniformBuf } },
           { binding: 2, resource: { buffer: gBufs[p] } },
@@ -1432,6 +1412,7 @@ async function main() {
       device.queue.writeBuffer(waterUniBuf, 96, envScratch.subarray(24, 28));
 
       // Decide SVGF temporal mode FIRST so pathtrace_turbo knows when gBufs[0/1] are ping-ponging (bit4=16)!
+      let seedSameSlot = false;
       if (useSvgf) {
         if (!state.temporalValid) {
           runTemporal = true; temporalMode = 0; useTempForDenoise = true;
@@ -1439,9 +1420,11 @@ async function main() {
           runTemporal = true; temporalMode = 1; useTempForDenoise = true;
         } else if (state.sampleCount <= 10) {
           runTemporal = true; temporalMode = 2; useTempForDenoise = true;
-        } else if (state.sampleCount <= 13 || state.sampleCount >= state.maxSpp) {
-          // Keep histBuf seeded both at SPP 13 AND at final converged IDLE frame so re-entering motion never flashes stale history!
+        } else if (state.sampleCount <= 13) {
           runTemporal = true; temporalMode = 0; useTempForDenoise = false;
+        } else if (state.sampleCount >= state.maxSpp) {
+          // Final settled IDLE frame: copy accumBuf -> histBuf[lastRenderedSlot] WITHOUT ping-ponging gBuf (keeps adaptive early-skip!)
+          runTemporal = true; temporalMode = 0; useTempForDenoise = false; seedSameSlot = true;
         } else {
           runTemporal = false; useTempForDenoise = false;
         }
@@ -1451,14 +1434,20 @@ async function main() {
       }
 
       // Patch pad_u0 (bit0=GI OFF, bit1=Checkerboard, bit2=VRS, bit3=WaterDyn, bit4=GBufPingPong) and pad_u1 (Fog density)
-      const modeBits = (state.giCache ? 0 : 1) | (cbMotion ? 2 : 0) | (cbMotion && state.vrsQuarter ? 4 : 0) | (state.waterAlive ? 8 : 0) | (runTemporal ? 16 : 0);
+      const isPingPong = runTemporal && !seedSameSlot;
+      const modeBits = (state.giCache ? 0 : 1) | (cbMotion ? 2 : 0) | (cbMotion && state.vrsQuarter ? 4 : 0) | (state.waterAlive ? 8 : 0) | (isPingPong ? 16 : 0);
       turboFlagsF32[0] = modeBits;
       turboFlagsF32[1] = state.volumetrics ? fog.density : 0.0;
       device.queue.writeBuffer(ptUniformBuf, 152, turboFlagsF32);
 
       if (runTemporal) {
-        slot = histPing;
-        histPing = 1 - histPing;
+        if (seedSameSlot) {
+          slot = lastRenderedSlot;
+          histPing = 1 - slot;
+        } else {
+          slot = histPing;
+          histPing = 1 - histPing;
+        }
         // Pack TemporalUniforms (144 bytes, including prevHistW/prevHistH for flicker-free cross-resolution reprojection!)
         tmpF32[0] = curCam[0]; tmpF32[1] = curCam[1]; tmpF32[2] = curCam[2]; tmpU32[3] = rw;
         tmpF32[4] = curCam[3]; tmpF32[5] = curCam[4]; tmpF32[6] = curCam[5]; tmpU32[7] = rh;
@@ -1613,21 +1602,6 @@ async function main() {
       pv.setBindGroup(0, dnVBGs[slot]);
       pv.dispatchWorkgroups(rw, Math.ceil(rh / 64), 1);
       pv.end();
-
-      if (useCascade2) {
-        // Cascade 2: On-Chip Workgroup-SRAM +-12px À-Trous Wavelet (64x1 -> 1x64 strips, 5.1x less VRAM bandwidth!)
-        const pah = enc.beginComputePass();
-        pah.setPipeline(dnAtrousHPipeline);
-        pah.setBindGroup(0, dnAtrousHBGs[slot]);
-        pah.dispatchWorkgroups(Math.ceil(rw / 64), rh, 1);
-        pah.end();
-
-        const pav = enc.beginComputePass();
-        pav.setPipeline(dnAtrousVPipeline);
-        pav.setBindGroup(0, dnAtrousVBGs[slot]);
-        pav.dispatchWorkgroups(rw, Math.ceil(rh / 64), 1);
-        pav.end();
-      }
     } else {
       const pc = enc.beginComputePass();
       pc.setPipeline(dnCopyPipeline);

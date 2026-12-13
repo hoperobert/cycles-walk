@@ -178,6 +178,11 @@ fn pass_h(
     let c_demod = c_dm.y;
     let spp_f = max(c_dm.z, 1.0);
     let c_glossy = c_dm.w;
+    // Pure sky pixels are already clean from precomputed clouds/Nishita -> skip 9-tap bilateral & keep sun/horizons razor-sharp!
+    if (c_d >= 99.0 && c_demod < 0.5 && c_glossy < 0.5) {
+        dst_f16[row_off + gid.x] = pack_hdr(center_val, spp_f);
+        return;
+    }
     // Gentler settle curve on glossy reflections (18 SPP vs 14 SPP diffuse) + tight +-4px once converged!
     let t_settle = clamp((spp_f - 1.0) / select(14.0, 18.0, c_glossy > 0.5), 0.0, 1.0);
     // Multi-scale kernel: wide +-8px ONLY on low-SPP (<12) diffuse irradiance; tight +-4px on glossy & converged motion!
@@ -195,19 +200,21 @@ fn pass_h(
     var lm1 = 0.0;
     var lm2 = 0.0;
     var cnt = 0.0;
-    for (var k = 0; k < 9; k = k + 1) {
-        if (k == 4) { continue; }
-        let off = select(offs_t[k], offs_w[k], use_wide);
-        let s_slot = u32(i32(c_slot) + off);
-        let s_dm = sh_dm[s_slot];
-        if (abs(c_demod - s_dm.y) < 0.5 && abs(c_glossy - s_dm.w) < 0.5 && dot(c_n, sh_n[s_slot]) > 0.85 && abs(c_d - s_dm.x) < max(0.12 * c_d, 0.10)) {
-            let v = sh_v[s_slot];
-            let lv = log2(luma(v) + 0.05);
-            m1 += v;
-            m2 += v * v;
-            lm1 += lv;
-            lm2 += lv * lv;
-            cnt += 1.0;
+    if (c_glossy < 0.5) {
+        for (var k = 0; k < 9; k = k + 1) {
+            if (k == 4) { continue; }
+            let off = select(offs_t[k], offs_w[k], use_wide);
+            let s_slot = u32(i32(c_slot) + off);
+            let s_dm = sh_dm[s_slot];
+            if (abs(c_demod - s_dm.y) < 0.5 && abs(c_glossy - s_dm.w) < 0.5 && dot(c_n, sh_n[s_slot]) > 0.85 && abs(c_d - s_dm.x) < max(0.12 * c_d, 0.10)) {
+                let v = sh_v[s_slot];
+                let lv = log2(luma(v) + 0.05);
+                m1 += v;
+                m2 += v * v;
+                lm1 += lv;
+                lm2 += lv * lv;
+                cnt += 1.0;
+            }
         }
     }
     var guide_val = center_val;
@@ -321,6 +328,10 @@ fn pass_v(
     let c_demod = c_dm.y;
     let spp_f = max(c_dm.z, 1.0);
     let c_glossy = c_dm.w;
+    if (c_d >= 99.0 && c_demod < 0.5 && c_glossy < 0.5) {
+        dst_f16[gid.y * params.width + gid.x] = pack_hdr(center_val, spp_f);
+        return;
+    }
     let t_settle = clamp((spp_f - 1.0) / select(14.0, 18.0, c_glossy > 0.5), 0.0, 1.0);
     let use_wide = c_demod > 0.5 && spp_f < 10.0;
     let offs_w = array<i32, 9>(-6, -4, -2, -1, 0, 1, 2, 4, 6);
