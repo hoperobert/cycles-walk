@@ -808,13 +808,13 @@ function buildPrismConservatory() {
     for (const sx of [-4.6, 4.6]) {
       // Travertine plinth base + brass collar + cylindrical travertine shaft + brass capital
       mb.addBox([sx - 0.44, 0.0, cz - 0.44], [sx + 0.44, 0.52, cz + 0.44], 0, true);
-      mb.addCylinder(sx, 0.52, 0.68, cz, 0.36, 0.33, 12, 3, false);
-      mb.addCylinder(sx, 0.68, 5.55, cz, 0.30, 0.27, 14, 0, true);
-      mb.addCylinder(sx, 5.55, 5.82, cz, 0.29, 0.42, 12, 3, false);
+      mb.addCylinder(sx, 0.52, 0.68, cz, 0.36, 0.33, 10, 3, false);
+      mb.addCylinder(sx, 0.68, 5.55, cz, 0.30, 0.27, 10, 0, true);
+      mb.addCylinder(sx, 5.55, 5.82, cz, 0.29, 0.42, 10, 3, false);
       mb.addBox([sx - 0.46, 5.82, cz - 0.46], [sx + 0.46, 6.15, cz + 0.46], 0, false);
     }
     // Vaulted Gunmetal Steel Roof Ribs arching across the full 20m glasshouse!
-    mb.addVaultRibZ(0.0, 6.15, 9.85, 3.85, cz - 0.13, cz + 0.13, 0.22, 14, 2);
+    mb.addVaultRibZ(0.0, 6.15, 9.85, 3.85, cz - 0.13, cz + 0.13, 0.22, 10, 2);
     // Decorative brushed-brass inner tension chord ring under the vault
     mb.addBox([-9.8, 6.12, cz - 0.06], [-4.6, 6.24, cz + 0.06], 3, false);
     mb.addBox([4.6, 6.12, cz - 0.06], [9.8, 6.24, cz + 0.06], 3, false);
@@ -832,9 +832,9 @@ function buildPrismConservatory() {
   for (const cz of [-4.6, 1.8, 8.2]) {
     // Brass suspension rod from vault crown (y=10.0) down to chandelier (y=4.2)
     mb.addCylinder(0.0, 4.4, 10.0, cz, 0.025, 0.025, 8, 3, false);
-    // Double brushed-brass halo rings
-    mb.addTorus(0.0, 4.15, cz, 1.15, 0.045, 20, 8, 3, 0, 0);
-    mb.addTorus(0.0, 3.55, cz, 0.65, 0.035, 16, 8, 3, 0, 0);
+    // Double brushed-brass halo rings (smooth octahedral normals)
+    mb.addTorus(0.0, 4.15, cz, 1.15, 0.045, 14, 6, 3, 0, 0);
+    mb.addTorus(0.0, 3.55, cz, 0.65, 0.035, 12, 6, 3, 0, 0);
     // Glowing warm filament lantern core inside crystal prism cage
     mb.addOctaCrystal(0.0, 3.95, cz, 0.16, 0.28, 0.16, 8, 12);
     // Central massive dispersive cut-crystal prism pendant!
@@ -852,8 +852,8 @@ function buildPrismConservatory() {
   for (let i = 0; i < 4; i++) {
     const pz = -7.3 + i * 5.6;
     for (const sx of [-7.2, 7.2]) {
-      mb.addCylinder(sx, 0.0, 0.85, pz, 0.52, 0.66, 12, 10, true); // Clearcoated emerald planter
-      mb.addCylinder(sx, 0.85, 0.92, pz, 0.68, 0.68, 12, 3, false); // Brass rim
+      mb.addCylinder(sx, 0.0, 0.85, pz, 0.52, 0.66, 10, 10, true); // Clearcoated emerald planter
+      mb.addCylinder(sx, 0.85, 0.92, pz, 0.68, 0.68, 10, 3, false); // Brass rim
       mb.addCylinder(sx, 0.92, 1.55, pz, 0.12, 0.09, 8, 2, false);  // Dark trunk
       mb.addFacetedObelisk(sx, pz, 1.45, 2.55, 3.65, 0.56, 0.36, 8, 11, 0.4 * i); // Geometric cypress topiary
     }
@@ -1210,26 +1210,26 @@ function buildCelestialOrrery() {
     /* 11 */ makeMat({ base_color: [0.05, 0.08, 0.16], roughness: 0.22, coat_weight: 1.0, coat_roughness: 0.025, coat_ior: 1.56 }), // Deep Lapis-Lazuli Clearcoat Planet Sphere!
   ];
 
-  // Circular Zodiac Floor (16-sided drum r=11.8) + Brass Concentric Floor Meridian Inlays
-  mb.addCylinder(0.0, -0.5, 0.0, 0.0, 12.2, 12.2, 24, 1, false);
-  mb.addTorus(0.0, 0.015, 0.0, 3.6, 0.035, 32, 6, 2, 0, 0);
-  mb.addTorus(0.0, 0.015, 0.0, 6.8, 0.035, 32, 6, 2, 0, 0);
-  mb.addTorus(0.0, 0.015, 0.0, 9.6, 0.035, 32, 6, 2, 0, 0);
+  // Circular Zodiac Floor (16-sided drum r=11.8) + Brass Concentric Floor Meridian Inlays (smooth octahedral normals)
+  mb.addCylinder(0.0, -0.5, 0.0, 0.0, 12.2, 12.2, 18, 1, false);
+  mb.addTorus(0.0, 0.015, 0.0, 3.6, 0.035, 22, 5, 2, 0, 0);
+  mb.addTorus(0.0, 0.015, 0.0, 6.8, 0.035, 22, 5, 2, 0, 0);
+  mb.addTorus(0.0, 0.015, 0.0, 9.6, 0.035, 22, 5, 2, 0, 0);
 
   // Central Monumental Stepped Travertine & Brass Orrery Pedestal (below floating armillary!)
-  mb.addCylinder(0.0, 0.0, 0.32, 0.0, 3.45, 3.35, 24, 0, true);
-  mb.addCylinder(0.0, 0.32, 0.38, 0.0, 3.25, 3.25, 24, 2, false);
-  mb.addCylinder(0.0, 0.38, 0.92, 0.0, 1.45, 1.25, 20, 1, true);
-  mb.addCylinder(0.0, 0.92, 1.04, 0.0, 1.32, 1.32, 20, 2, false);
+  mb.addCylinder(0.0, 0.0, 0.32, 0.0, 3.45, 3.35, 16, 0, true);
+  mb.addCylinder(0.0, 0.32, 0.38, 0.0, 3.25, 3.25, 16, 2, false);
+  mb.addCylinder(0.0, 0.38, 0.92, 0.0, 1.45, 1.25, 14, 1, true);
+  mb.addCylinder(0.0, 0.92, 1.04, 0.0, 1.32, 1.32, 14, 2, false);
   // Sweeping brass cradle arcs holding the colossal armillary sphere aloft
-  mb.addCylinder(0.0, 1.04, 1.85, 0.0, 0.18, 0.10, 14, 2, false);
+  mb.addCylinder(0.0, 1.04, 1.85, 0.0, 0.18, 0.10, 10, 2, false);
 
   // COLOSSAL SMOOTH-SHADED CELESTIAL ARMILLARY ORRERY (center [0, 4.95, 0])
-  // Smooth vertex normals make every brass/chrome/copper meridian ring liquid-smooth!
-  mb.addTorus(0.0, 4.95, 0.0, 3.35, 0.14, 40, 14, 2, 0.35, 0.15);   // Outer 24k Brushed Brass Ecliptic Ring
-  mb.addTorus(0.0, 4.95, 0.0, 2.75, 0.11, 36, 12, 3, 1.25, -0.45);  // Mirror Platinum-Chrome Meridian Ring
-  mb.addTorus(0.0, 4.95, 0.0, 2.10, 0.10, 32, 12, 4, -0.68, 0.82);  // Antique Copper Equinoctial Ring
-  mb.addTorus(0.0, 4.95, 0.0, 1.42, 0.08, 28, 10, 2, 0.95, 1.35);   // Inner Golden Brass Orbit Ring
+  // Smooth octahedral vertex normals make every brass/chrome/copper meridian ring liquid-smooth at 2x fewer tris!
+  mb.addTorus(0.0, 4.95, 0.0, 3.35, 0.14, 26, 8, 2, 0.35, 0.15);   // Outer 24k Brushed Brass Ecliptic Ring
+  mb.addTorus(0.0, 4.95, 0.0, 2.75, 0.11, 24, 8, 3, 1.25, -0.45);  // Mirror Platinum-Chrome Meridian Ring
+  mb.addTorus(0.0, 4.95, 0.0, 2.10, 0.10, 22, 8, 4, -0.68, 0.82);  // Antique Copper Equinoctial Ring
+  mb.addTorus(0.0, 4.95, 0.0, 1.42, 0.08, 20, 7, 2, 0.95, 1.35);   // Inner Golden Brass Orbit Ring
   // Central cut-crystal faceted solar diamond suspended at [0, 4.95, 0]!
   mb.addOctaCrystal(0.0, 4.95, 0.0, 0.56, 0.88, 0.56, 8, 5, 0.2);
 
@@ -1266,10 +1266,10 @@ function buildCelestialOrrery() {
     // Smooth cylindrical classical travertine & brass columns at each vertex!
     const cx = Math.cos(a0) * R_COL;
     const cz = Math.sin(a0) * R_COL;
-    mb.addCylinder(cx, 0.0, 0.45, cz, 0.46, 0.42, 14, 0, true);
-    mb.addCylinder(cx, 0.45, 0.60, cz, 0.38, 0.34, 14, 2, false);
-    mb.addCylinder(cx, 0.60, 7.10, cz, 0.31, 0.28, 16, 0, true);
-    mb.addCylinder(cx, 7.10, 7.45, cz, 0.30, 0.46, 14, 2, false);
+    mb.addCylinder(cx, 0.0, 0.45, cz, 0.46, 0.42, 10, 0, true);
+    mb.addCylinder(cx, 0.45, 0.60, cz, 0.38, 0.34, 10, 2, false);
+    mb.addCylinder(cx, 0.60, 7.10, cz, 0.31, 0.28, 10, 0, true);
+    mb.addCylinder(cx, 7.10, 7.45, cz, 0.30, 0.46, 10, 2, false);
 
     // Warm observatory wall sconces on alternating bays
     if (i % 2 === 0) {
@@ -1281,9 +1281,9 @@ function buildCelestialOrrery() {
   }
 
   // Soaring Smooth Classical Rotunda Dome (y = 7.4..13.2) w/ Open Circular Astronomical Oculus (r = 3.2m)!
-  mb.addDomeShell(0.0, 7.4, 0.0, 11.45, 5.8, 0.28, 28, 10, 9);
+  mb.addDomeShell(0.0, 7.4, 0.0, 11.45, 5.8, 0.28, 20, 7, 9);
   // Burnished brass oculus compression ring catching the golden sunbeam!
-  mb.addTorus(0.0, 13.0, 0.0, 3.25, 0.18, 28, 10, 2, 0, 0);
+  mb.addTorus(0.0, 13.0, 0.0, 3.25, 0.18, 20, 7, 2, 0, 0);
 
   // Lights: Subtle warm observatory sconces + oculus sky-fill (main sunbeam comes from real Nishita Sun + Volumetrics!)
   const lights = [
@@ -1361,12 +1361,12 @@ function buildSunkenCathedral() {
     // Tall Smooth Nave Columns flanking the central processional walkway (x = ±4.8)!
     for (const sx of [-4.8, 4.8]) {
       mb.addBox([sx - 0.62, -0.22, bz - 0.62], [sx + 0.62, 0.52, bz + 0.62], 0, true);
-      mb.addCylinder(sx, 0.52, 8.45, bz, 0.44, 0.40, 16, 0, true);
-      mb.addCylinder(sx, 8.45, 8.85, bz, 0.42, 0.60, 14, 9, false);
+      mb.addCylinder(sx, 0.52, 8.45, bz, 0.44, 0.40, 10, 0, true);
+      mb.addCylinder(sx, 8.45, 8.85, bz, 0.42, 0.60, 10, 9, false);
     }
 
     // Soaring Smooth Stone Vault Ribs spanning the 20m Cathedral Nave!
-    mb.addVaultRibZ(0.0, 8.6, 9.8, 4.6, bz - 0.34, bz + 0.34, 0.52, 16, 0);
+    mb.addVaultRibZ(0.0, 8.6, 9.8, 4.6, bz - 0.34, bz + 0.34, 0.52, 10, 0);
 
     // Dichroic Thin-Film Stained Lancet Glass Panels between piers (transparent shadows -> colored volumetric sunbeams!)
     if (bay < 5) {
@@ -1384,7 +1384,7 @@ function buildSunkenCathedral() {
   }
 
   // Vaulted Stone Nave Roof Shell (leaving narrow clerestory light-slits along the crown for crisp ceiling bounce!)
-  mb.addVaultRibZ(0.0, 8.95, 10.1, 4.75, -14.2, 16.2, 0.25, 16, 0);
+  mb.addVaultRibZ(0.0, 8.95, 10.1, 4.75, -14.2, 16.2, 0.25, 12, 0);
 
   // South Entrance Wall (solid stone backdrop behind camera)
   mb.addBox([-10.4, 0.0, -14.5], [10.4, 13.8, -13.8], 0, true);
@@ -1395,24 +1395,24 @@ function buildSunkenCathedral() {
   mb.addBox([-2.8, 0.0, 15.6], [2.8, 4.8, 16.4], 0, true);
   mb.addBox([-2.8, 10.4, 15.6], [2.8, 13.8, 16.4], 0, true);
   // Smooth Burnished-Gold & Iron Rose Window Wheel + Dichroic Glass Disc!
-  mb.addTorus(0.0, 7.6, 15.85, 2.75, 0.16, 28, 10, 4, Math.PI * 0.5, 0);
-  mb.addTorus(0.0, 7.6, 15.85, 1.35, 0.10, 24, 8, 3, Math.PI * 0.5, 0);
+  mb.addTorus(0.0, 7.6, 15.85, 2.75, 0.16, 20, 7, 4, Math.PI * 0.5, 0);
+  mb.addTorus(0.0, 7.6, 15.85, 1.35, 0.10, 16, 6, 3, Math.PI * 0.5, 0);
   mb.addQuad([-2.75, 4.85, 15.95], [2.75, 4.85, 15.95], [2.75, 10.35, 15.95], [-2.75, 10.35, 15.95], 6);
 
   // HERO ALTAR PIECE ([0, 0.46, 12.6]): MONUMENTAL CRYSTAL & BURNISHED-GOLD MONSTRANCE!
   mb.addBox([-1.4, 0.46, 11.7], [1.4, 1.48, 13.5], 9, true); // Carved limestone altar table
-  mb.addCylinder(0.0, 1.48, 2.25, 12.6, 0.24, 0.12, 14, 3, false); // Gold pedestal stem
-  mb.addTorus(0.0, 3.65, 12.6, 1.38, 0.13, 32, 12, 3, Math.PI * 0.5, 0); // Smooth vertical gold halo ring!
-  mb.addTorus(0.0, 3.65, 12.6, 0.92, 0.08, 28, 10, 3, Math.PI * 0.5, 0.35); // Tilted inner gold ring
+  mb.addCylinder(0.0, 1.48, 2.25, 12.6, 0.24, 0.12, 10, 3, false); // Gold pedestal stem
+  mb.addTorus(0.0, 3.65, 12.6, 1.38, 0.13, 22, 8, 3, Math.PI * 0.5, 0); // Smooth vertical gold halo ring!
+  mb.addTorus(0.0, 3.65, 12.6, 0.92, 0.08, 18, 7, 3, Math.PI * 0.5, 0.35); // Tilted inner gold ring
   mb.addOctaCrystal(0.0, 3.65, 12.6, 0.46, 0.95, 0.46, 8, 5, 0.25); // Cut-crystal dispersive monstrance heart!
 
   // 4 Forged-Iron & Gold Sanctuary Fire Braziers lining the Flooded Causeway (warm equiangular firelight halos!)
   for (const bz of [-4.5, 5.5]) {
     for (const sx of [-2.45, 2.45]) {
-      mb.addCylinder(sx, -0.22, 0.65, bz, 0.34, 0.24, 12, 0, true);
-      mb.addCylinder(sx, 0.65, 1.25, bz, 0.16, 0.42, 14, 4, true);
-      mb.addTorus(sx, 1.26, bz, 0.42, 0.045, 18, 8, 3, 0, 0);
-      mb.addCylinder(sx, 1.18, 1.38, bz, 0.28, 0.18, 10, 8, false); // Glowing fire embers!
+      mb.addCylinder(sx, -0.22, 0.65, bz, 0.34, 0.24, 10, 0, true);
+      mb.addCylinder(sx, 0.65, 1.25, bz, 0.16, 0.42, 10, 4, true);
+      mb.addTorus(sx, 1.26, bz, 0.42, 0.045, 12, 6, 3, 0, 0);
+      mb.addCylinder(sx, 1.18, 1.38, bz, 0.28, 0.18, 8, 8, false); // Glowing fire embers!
     }
   }
 

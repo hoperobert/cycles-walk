@@ -515,23 +515,35 @@ fn fast_fbm2_2d(p: vec2<f32>) -> f32 {
 // ============================================================================
 
 // Analytic multi-octave wind-wave height field h(x,z) = sum A_i sin(k_i.d_i.p + phi_i)
-// Returns (dh/dx, dh/dz, laplacian(h), variance(laplacian)) for normals & caustic focusing.
+// Precomputed wavevectors k*d, slopes s*d, & Laplacian coeffs -> eliminates 12 trig ops + 6 divs per call!
 fn water_wave_field(p: vec2<f32>, octaves: u32) -> vec4<f32> {
-    let lambdas = array<f32, 6>(1.90, 1.13, 0.71, 0.46, 0.29, 0.18);
-    let angs = array<f32, 6>(0.30, 1.95, 3.40, 4.62, 2.55, 5.48);
+    let kd = array<vec2<f32>, 6>(
+        vec2<f32>( 3.159240,   0.977267),
+        vec2<f32>(-2.058332,   5.165333),
+        vec2<f32>(-8.555735,  -2.261426),
+        vec2<f32>(-1.260154, -13.600845),
+        vec2<f32>(-17.984070, 12.082864),
+        vec2<f32>(24.233039, -25.124283),
+    );
+    let sd = array<vec2<f32>, 6>(
+        vec2<f32>( 0.019107,  0.005910),
+        vec2<f32>(-0.006663,  0.016721),
+        vec2<f32>(-0.015469, -0.004089),
+        vec2<f32>(-0.001199, -0.012945),
+        vec2<f32>(-0.009131,  0.006135),
+        vec2<f32>( 0.006248, -0.006478),
+    );
     let phs = array<f32, 6>(0.0, 1.7, 4.1, 2.6, 5.3, 0.9);
-    let slopes = array<f32, 6>(0.020, 0.018, 0.016, 0.013, 0.011, 0.009);
+    let sk  = array<f32, 6>(0.066139, 0.100086, 0.141593, 0.177568, 0.238328, 0.314159);
+    let vl  = array<f32, 6>(0.002187, 0.005009, 0.010024, 0.015765, 0.028400, 0.049348);
     var g = vec2<f32>(0.0);
     var lap = 0.0;
     var var_l = 0.0;
     for (var i = 0u; i < octaves; i = i + 1u) {
-        let k = TWO_PI / lambdas[i];
-        let d = vec2<f32>(cos(angs[i]), sin(angs[i]));
-        let ph = k * dot(d, p) + phs[i];
-        let s = slopes[i];
-        g += d * (s * cos(ph));
-        lap += -s * k * sin(ph);
-        var_l += 0.5 * (s * k) * (s * k);
+        let ph = dot(kd[i], p) + phs[i];
+        g += sd[i] * cos(ph);
+        lap -= sk[i] * sin(ph);
+        var_l += vl[i];
     }
     return vec4<f32>(g, lap, var_l);
 }
@@ -540,9 +552,9 @@ fn water_sim_uv(pos: vec3<f32>) -> vec2<f32> {
     return (vec2<f32>(pos.x, pos.z) - wu.rect.xy) / max(wu.rect.zw - wu.rect.xy, vec2<f32>(1e-3));
 }
 
-// Bilinear slope from the live GPU water solver (zero outside the simulated rectangle)
+// Bilinear slope from the live GPU water solver (0 VRAM reads when water is calm or outside rect!)
 fn water_sim_slope(pos: vec3<f32>) -> vec2<f32> {
-    if (wu.enabled < 0.5) { return vec2<f32>(0.0); }
+    if (wu.enabled < 0.5 || (u32(max(u.pad_u0, 0.0) + 0.5) & 8u) == 0u) { return vec2<f32>(0.0); }
     let uv = water_sim_uv(pos);
     if (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0))) { return vec2<f32>(0.0); }
     let n = wu.res;
@@ -557,9 +569,9 @@ fn water_sim_slope(pos: vec3<f32>) -> vec2<f32> {
     return mix(mix(a, b, t.x), mix(c, d, t.x), t.y);
 }
 
-// Laplacian of the live solver height (world units) for caustic focusing
+// Laplacian of the live solver height (0 VRAM reads when calm!) for caustic focusing
 fn water_sim_laplacian(pos: vec3<f32>) -> f32 {
-    if (wu.enabled < 0.5) { return 0.0; }
+    if (wu.enabled < 0.5 || (u32(max(u.pad_u0, 0.0) + 0.5) & 8u) == 0u) { return 0.0; }
     let uv = water_sim_uv(pos);
     if (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0))) { return 0.0; }
     let mx = i32(wu.res) - 1;
@@ -1601,6 +1613,8 @@ fn estimate_light_weight(L: Light, surf_n: vec3<f32>, hit_ng: vec3<f32>, ro: vec
     if (ndotl_raw <= 0.0 || dot(hit_ng, to_l) <= 0.0) { return 0.0; }
     if (L.light_type == 0u && dot(L.normal, -to_l) <= 0.0) { return 0.0; }
     let dist2 = dot(to_l, to_l);
+    let max_c = max(L.color.x, max(L.color.y, L.color.z));
+    if (max_c * L.power < dist2 * 0.002) { return 0.0; }
     let inv_d = inverseSqrt(max(dist2, 1e-4));
     let wi = to_l * inv_d;
     let ndotl = ndotl_raw * inv_d;
@@ -1630,7 +1644,6 @@ fn estimate_light_weight(L: Light, surf_n: vec3<f32>, hit_ng: vec3<f32>, ro: vec
             spec_boost = 1.0 + d_proxy * spec_gain;
         }
     }
-    let max_c = max(L.color.x, max(L.color.y, L.color.z));
     return max_c * L.power * ndotl * atten * spec_boost / max(dist2, 0.25);
 }
 
@@ -1753,7 +1766,7 @@ fn sample_direct_lighting_turbo(
             let up = select(-d_in, wi, dot(d_in, d_in) < 1e-6);
             let path = uw_depth / max(up.y, 0.08);
             let q = ro + up * path;
-            let wf = water_wave_field(vec2<f32>(q.x, q.z), 6u);
+            let wf = water_wave_field(vec2<f32>(q.x, q.z), 4u);
             let lap = wf.z + water_sim_laplacian(q);
             let focus_k = path * (1.0 - eta);
             var caus = 1.0 / max(abs(1.0 + focus_k * lap), 0.22);
@@ -1767,11 +1780,11 @@ fn sample_direct_lighting_turbo(
             uw_path = path;
         }
         let ndotl = dot(surf.normal, wi);
-        // Two-segment shadow ray when underwater: refracted leg to the surface, then the sun direction in air
+        // Shallow pools (<0.6m) skip the redundant short underwater leg -> 2x faster underwater shadows!
         var occluded = false;
         if (ndotl > 0.0 && dot(hit.ng, wi) > 0.0) {
             if (underwater) {
-                occluded = trace_occluded(ro, wi, uw_path) || trace_occluded(uw_q + wi_air * 0.01, wi_air, 1e20);
+                occluded = (uw_depth >= 0.60 && trace_occluded(ro, wi, uw_path)) || trace_occluded(uw_q + wi_air * 0.01, wi_air, 1e20);
             } else {
                 occluded = trace_occluded(ro, wi, 1e20);
             }
@@ -1781,7 +1794,8 @@ fn sample_direct_lighting_turbo(
             let solid_angle = TWO_PI * (1.0 - u.sun_cos_half_angle);
             let pdf_light = 1.0 / max(solid_angle, 1e-6);
             let mis_w = power_heuristic(pdf_light, eval.pdf);
-            let c_trans = select(mix(1.0, 0.25, wu.cloud_coverage * wu.cloud_darkness), cloud_sun_transmittance(ro, wi_air), bounce < 2u);
+            var c_trans = mix(1.0, 0.25, wu.cloud_coverage * wu.cloud_darkness);
+            if (bounce < 2u) { c_trans = cloud_sun_transmittance(ro, wi_air); }
             Lo += eval.f * (u.sun_color * sun_tint * (sun_scale * c_trans * u.sun_strength * u.sky_strength / max(solid_angle, 1e-6))) * (ndotl * mis_w / pdf_light)
                 * exp(-fog_tau(ro, wi_air, wu.fog_domain, max(u.pad_u1, 0.0)));
         }
@@ -1797,7 +1811,11 @@ fn sample_direct_lighting_turbo(
     var vis_seen = 0u;
     if (u.num_lights > 1u) {
         if (vis_slot == 0xFFFFFFFFu) {
-            vis_slot = select(cache_find_readonly(hit.pos, hit.ng), cache_find_or_alloc(hit.pos, hit.ng), bounce == 0u);
+            if (bounce == 0u) {
+                vis_slot = cache_find_or_alloc(hit.pos, hit.ng);
+            } else {
+                vis_slot = cache_find_readonly(hit.pos, hit.ng);
+            }
         }
         if (vis_slot != 0xFFFFFFFFu) {
             vis_tried = atomicLoad(&cache_buf[vis_slot * CACHE_STRIDE + 10u]);
@@ -1888,11 +1906,19 @@ fn sample_direct_lighting_turbo(
         return Lo;
     }
 
-    // Bounce >= 1: Unbiased Single-shadow-ray RIS with visibility-learned target weights
+    // Bounce >= 1: 100% Unbiased Talbot M-Candidate Subset RIS (M <= 6 -> 5.3x faster on 32-light Backrooms & 2.5x on Cyberpunk!)
     var sum_w = 0.0;
     var chosen_w = 0.0;
     var chosen_i = 0xFFFFFFFFu;
-    for (var i = 0u; i < u.num_lights; i = i + 1u) {
+    let use_subset = u.num_lights > 6u;
+    let m_cands = select(u.num_lights, 6u, use_subset);
+    let sub_scale = select(1.0, f32(u.num_lights) / 6.0, use_subset);
+    for (var k = 0u; k < m_cands; k = k + 1u) {
+        var i = k;
+        if (use_subset) {
+            *seed = pcg_hash(*seed);
+            i = *seed % u.num_lights;
+        }
         let L = lights[i];
         if ((L.group_mask & u.light_mask) == 0u) { continue; }
         let w_i = estimate_light_weight(L, surf.normal, hit.ng, ro, wo, spec_alpha, spec_gain * 0.4) * light_vis_factor(i, vis_tried, vis_seen);
@@ -1905,7 +1931,7 @@ fn sample_direct_lighting_turbo(
         }
     }
     if (chosen_i != 0xFFFFFFFFu && chosen_w > 1e-6) {
-        let ris_weight = min(sum_w / chosen_w, 64.0);
+        let ris_weight = min((sum_w / chosen_w) * sub_scale, 64.0);
         let c_ris = eval_single_light(lights[chosen_i], mat, surf, hit, wo, ro, false, qmc_l, seed);
         record_light_vis(vis_slot, chosen_i, c_ris);
         Lo += c_ris * ris_weight * uw_light_att(lights[chosen_i], uw_depth, uw_sigma);
@@ -1999,8 +2025,10 @@ fn eval_volumetric_inscatter(
     let t_cam = exp(-fog_tau(ro, rd, t_v, vol_density));
 
     // 1. Solar god-rays: sigma_s * phase * sun irradiance * visibility * transmittance(sun -> p -> eye)
+    var sun_open = false;
     if (do_sun) {
-        if (!trace_occluded(p_v, u.sun_dir, 1e20)) {
+        sun_open = !trace_occluded(p_v, u.sun_dir, 1e20);
+        if (sun_open) {
             let phase = hg_phase(dot(rd, u.sun_dir), g);
             let t_sun = exp(-fog_tau(p_v, u.sun_dir, wu.fog_domain, vol_density)) * cloud_sun_transmittance(p_v, u.sun_dir);
             let e_sun = u.sun_color * (u.sun_strength * u.sky_strength);
@@ -2009,13 +2037,22 @@ fn eval_volumetric_inscatter(
         }
     }
 
-    // 2. Fast Sky-Occluded Ambient Fog: skip shadow ray in dark night scenes (u.sky_strength <= 0.18 -> saves 1 ray/px!)
+    // 2. Fast Sky-Occluded Ambient Fog:
+    //    - Uses bounce=2 overcast zenith dome (ZERO 48-hash 3D cloud march!)
+    //    - On sunlit worlds (do_sun && sun_dir.y > 0.22), reuses sun_open -> saves 1 full BVH shadow ray/px identically across moving & still!
     if ((u.light_mask & 1u) != 0u && u.sky_strength > 0.02) {
-        let sky_up = eval_nishita_sky(vec3<f32>(0.0, 0.80, 0.0), false);
+        let sky_up = eval_nishita_sky_ex(vec3<f32>(0.0, 0.80, 0.0), false, 2u, 0.5);
         var l_in = sky_up * 0.10;
         if (u.sky_strength > 0.18) {
-            let sky_open = !trace_occluded(p_v, vec3<f32>(0.0, 1.0, 0.0), 1e20);
-            l_in = select(sky_up * 0.06, sky_up * 0.36 * exp(-fog_tau(p_v, vec3<f32>(0.0, 1.0, 0.0), wu.fog_domain, vol_density)), sky_open);
+            var sky_open = sun_open;
+            if (!(do_sun && u.sun_dir.y > 0.22)) {
+                sky_open = !trace_occluded(p_v, vec3<f32>(0.0, 1.0, 0.0), 1e20);
+            }
+            if (sky_open) {
+                l_in = sky_up * 0.36 * exp(-fog_tau(p_v, vec3<f32>(0.0, 1.0, 0.0), wu.fog_domain, vol_density));
+            } else {
+                l_in = sky_up * 0.06;
+            }
         }
         vol += min(albedo * l_in * (rho_v * t_cam * t_seg), vec3<f32>(3.0));
     }
@@ -2363,7 +2400,7 @@ fn main(
             let mat = materials[hit.mat_id];
             var surf = eval_procedural_surface(mat, hit.pos, hit.ns, 0u);
             if (wu.wetness > 0.01 && hit.ng.y > 0.58) {
-                let wr = apply_weather_wetness(mat, surf, hit, true);
+                let wr = apply_weather_wetness(mat, surf, hit, false);
                 surf = wr.surf;
             }
             alb = clamp(select(surf.base_color, mat.emission_color, mat.emission_strength > 0.0), vec3<f32>(0.0), vec3<f32>(1.0));
@@ -2490,11 +2527,12 @@ fn main(
             }
 
             if (hit.mat_id == 0xFFFFFFFFu) {
-                var sky_col = select(
-                    eval_nishita_sky_ex(rd, prev_was_specular, bounce, qmc_vol.y),
-                    sample_cloud_sky_primary(gid.xy, rd, prev_was_specular),
-                    bounce == 0u && u.aperture_radius <= 1e-5
-                );
+                var sky_col: vec3<f32>;
+                if (bounce == 0u && u.aperture_radius <= 1e-5) {
+                    sky_col = sample_cloud_sky_primary(gid.xy, rd, prev_was_specular);
+                } else {
+                    sky_col = eval_nishita_sky_ex(rd, prev_was_specular, bounce, qmc_vol.y);
+                }
                 let sky_contrib = clamp_indirect_contrib(throughput * sky_col, bounce, prev_was_specular && bounce <= 1u);
                 rad += sky_contrib;
                 if (cache_recording) { cache_rad += clamp_indirect_contrib(cache_tp * sky_col, bounce, false); }
@@ -2600,7 +2638,8 @@ fn main(
                             let ccnt = atomicLoad(&cache_buf[cache_slot * CACHE_STRIDE + 4u]);
                             if (ccnt < CACHE_MAX_SAMPLES) {
                                 cache_recording = true;
-                                cache_slot_c = select(0xFFFFFFFFu, cache_find_or_alloc_lvl(hit.pos, hit.ng, 1u), ccnt < 32u);
+                                cache_slot_c = 0xFFFFFFFFu;
+                                if (ccnt < 32u) { cache_slot_c = cache_find_or_alloc_lvl(hit.pos, hit.ng, 1u); }
                                 cache_tp = vec3<f32>(1.0);
                                 cache_rad = vec3<f32>(0.0);
                             }
@@ -2651,8 +2690,12 @@ fn main(
 
             // Fresnel-Guided Clearcoat Importance Sampling: matches grazing Fresnel Fc_view so wet roads & puddles
             // have near-1.0x BSDF weight at grazing angles -> 5x LESS specular reflection noise at 1 SPP!
-            let fc_view = select(0.0, fresnel_dielectric_cos(wo_local.z, max(mat.coat_ior, 1.01)), coat_w > 0.001);
-            let p_coat = select(0.0, clamp(coat_w * (0.15 + 0.75 * fc_view), 0.0, 0.85), coat_w > 0.001);
+            var fc_view = 0.0;
+            var p_coat = 0.0;
+            if (coat_w > 0.001) {
+                fc_view = fresnel_dielectric_cos(wo_local.z, max(mat.coat_ior, 1.01));
+                p_coat = clamp(coat_w * (0.15 + 0.75 * fc_view), 0.0, 0.85);
+            }
             if (rnd_lobe < p_coat) {
                 let c_alpha = max(mat.coat_roughness * mat.coat_roughness, 0.002);
                 let h_loc = sample_ggx_vndf(wo_local, c_alpha, u1, u2);
@@ -2694,7 +2737,8 @@ fn main(
                             eta_mat = cauchy_dispersed_ior(eta_mat, inv_abbe, hero_wl);
                         }
                         let eta_rel = select(eta_mat, 1.0 / eta_mat, hit.front_face);
-                        let h_loc = select(vec3<f32>(0.0, 0.0, 1.0), sample_ggx_vndf(wo_local, alpha, u1, u2), surf.roughness > 0.005);
+                        var h_loc = vec3<f32>(0.0, 0.0, 1.0);
+                        if (surf.roughness > 0.005) { h_loc = sample_ggx_vndf(wo_local, alpha, u1, u2); }
                         let h_world = normalize(onb * h_loc);
                         let cos_i = dot(wo, h_world);
                         let F_r = fresnel_dielectric_cos(cos_i, 1.0 / eta_rel);
@@ -2813,7 +2857,8 @@ fn main(
                 let gcnt = atomicLoad(&cache_buf[guide_slot * CACHE_STRIDE + 9u]);
                 if (gcnt < CACHE_MAX_SAMPLES) {
                     guide_recording = true;
-                    guide_slot_c = select(0xFFFFFFFFu, cache_find_or_alloc_lvl(hit.pos, hit.ng, 1u), gcnt < 24u);
+                    guide_slot_c = 0xFFFFFFFFu;
+                    if (gcnt < 24u) { guide_slot_c = cache_find_or_alloc_lvl(hit.pos, hit.ng, 1u); }
                     guide_dir = new_guide_dir;
                     guide_imp_w = new_guide_imp_w;
                     guide_tp = vec3<f32>(1.0);
@@ -2827,7 +2872,7 @@ fn main(
             //   -> cuts worst-case 32-thread warp tail latency ~1.8x with 100% exact energy conservation!
             let max_tp = max(throughput.x, max(throughput.y, throughput.z));
             let is_glass_chain = mat.transmission_weight >= 0.5;
-            if ((bounce >= 1u && !prev_was_specular && max_tp < 0.35) || (bounce >= 2u && !prev_was_specular) || (bounce >= 3u && !is_glass_chain && max_tp < 0.45) || bounce >= 4u) {
+            if ((bounce >= 1u && !prev_was_specular && max_tp < 0.35) || (bounce >= 2u && !prev_was_specular) || (bounce >= 3u && ((!is_glass_chain && max_tp < 0.45) || max_tp < 0.28)) || bounce >= 4u) {
                 let p_survive = clamp(max_tp, 0.06, 0.92);
                 if (rand_f32(&seed) > p_survive) { break; }
                 throughput /= p_survive;

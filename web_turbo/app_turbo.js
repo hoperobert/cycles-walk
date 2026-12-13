@@ -4,7 +4,7 @@
 // paired with Online GPU vMF Path Guiding, World-Space GI Cache, Sobol-Burley QMC,
 // Multiscatter GGX, packed f16/u8 G-Buffer & HDR buffers, 2-pass separable denoiser, & FidelityFX CAS!
 
-import { TURBO_EXTRA_LEVELS, TurboExtraWorldController } from './scenes_turbo.js?v=24';
+import { TURBO_EXTRA_LEVELS, TurboExtraWorldController } from './scenes_turbo.js?v=25';
 
 const VIEW_NAMES = [
   'AgX (Blender 5.3)',
@@ -258,7 +258,7 @@ async function main() {
 
   // 3. Compile TURBO WGSL shaders (PathTrace + SVGF Temporal Reprojection + On-Chip SRAM Denoise + OCIO Display)
   setStatus('Compiling Turbo SVGF-RT + vMF + f16 WGSL pipelines...');
-  const SHADER_VER = 'v=24';
+  const SHADER_VER = 'v=25';
   const [ptWgsl, tmpWgsl, dnWgsl, dispWgsl, waterWgsl, cloudWgsl] = await Promise.all([
     loadText(`../shaders_turbo/pathtrace_turbo.wgsl?${SHADER_VER}`),
     loadText(`../shaders_turbo/temporal_turbo.wgsl?${SHADER_VER}`),
@@ -379,6 +379,7 @@ async function main() {
     nextLightningAt: performance.now() + 3800,
     cloudsDirty: true,
     savedOutdoorPreset: null,
+    autoRainFromCyberpunk: false,
   };
 
   function applyFogPreset(lvl) {
@@ -910,13 +911,24 @@ async function main() {
     applyFogPreset(lvl);
     syncWaterForLevel(lvl);
     if (lvl === 1) {
-      if (weather.preset !== 'clear') weather.savedOutdoorPreset = weather.preset;
+      if (weather.preset !== 'clear' && !weather.autoRainFromCyberpunk) weather.savedOutdoorPreset = weather.preset;
+      weather.autoRainFromCyberpunk = false;
       applyWeatherPreset('clear', true);
-    } else if (lvl === 10 && weather.preset !== 'rain' && weather.preset !== 'storm') {
-      applyWeatherPreset('rain', true);
+    } else if (lvl === 10) {
+      if (weather.preset !== 'rain' && weather.preset !== 'storm') {
+        weather.savedOutdoorPreset = weather.preset;
+        weather.autoRainFromCyberpunk = true;
+        applyWeatherPreset('rain', true);
+      } else {
+        invalidateGiCache();
+      }
     } else {
-      const restore = weather.savedOutdoorPreset || (WEATHER_PRESETS[weather.preset] ? weather.preset : null);
+      // Leaving Cyberpunk or Backrooms: restore saved outdoor preset (never leak Cyberpunk rain onto other worlds!)
+      const restore = weather.autoRainFromCyberpunk
+        ? (weather.savedOutdoorPreset || 'cloudy')
+        : (weather.savedOutdoorPreset || (WEATHER_PRESETS[weather.preset] ? weather.preset : null));
       weather.savedOutdoorPreset = null;
+      weather.autoRainFromCyberpunk = false;
       if (restore && WEATHER_PRESETS[restore]) applyWeatherPreset(restore, true);
       else invalidateGiCache();
     }
@@ -1019,6 +1031,7 @@ async function main() {
   });
   function applyWeatherPreset(name, silent = false) {
     const p = WEATHER_PRESETS[name] || WEATHER_PRESETS.cloudy;
+    if (!silent) weather.autoRainFromCyberpunk = false;
     weather.preset = name;
     weather.cloudCoverage = p.cov;
     weather.cloudDensity = p.dens;
@@ -1091,6 +1104,10 @@ async function main() {
   $('rng-fogg').addEventListener('input', (e) => { fog.g = parseFloat(e.target.value); $('val-fogg').textContent = fog.g.toFixed(2); writeEnvUniforms(); resetAccum(); });
   $('rng-fogh').addEventListener('input', (e) => { fog.falloff = parseFloat(e.target.value); $('val-fogh').textContent = fog.falloff.toFixed(2); writeEnvUniforms(); invalidateGiCache(); });
   const defaultWeather = WEATHER_PRESETS[initWeatherParam] ? initWeatherParam : (initLevel === 1 ? 'clear' : (initLevel === 10 ? 'rain' : 'cloudy'));
+  if (initLevel === 10 && !WEATHER_PRESETS[initWeatherParam]) {
+    weather.savedOutdoorPreset = 'cloudy';
+    weather.autoRainFromCyberpunk = true;
+  }
   applyWeatherPreset(defaultWeather, true);
   $('btn-svgf').addEventListener('click', () => {
     state.realTimeSvgf = !state.realTimeSvgf;
