@@ -364,6 +364,7 @@ async function main() {
     lightningFlash: 0.0,
     nextLightningAt: performance.now() + 3800,
     cloudsDirty: true,
+    savedOutdoorPreset: null,
   };
 
   function applyFogPreset(lvl) {
@@ -390,6 +391,11 @@ async function main() {
     }
     if ($('m-btn-weather')) {
       $('m-btn-weather').classList.toggle('active', weather.rain > 0.02 || weather.preset === 'golden' || weather.preset === 'storm');
+    }
+    if ($('btn-rain')) {
+      const rainOn = state.rain || weather.rain > 0.05;
+      $('btn-rain').classList.toggle('active', rainOn);
+      $('btn-rain').textContent = `Rain on Water [R]: ${rainOn ? 'ON' : 'OFF'}`;
     }
   }
 
@@ -756,6 +762,7 @@ async function main() {
     extraWorld.setPlayerModes(state.flyMode ? 1 : 0, state.crouch ? 1 : 0);
     extraWorld.setSun(state.sunEl, state.sunAz, state.sunAngle, state.sunStrength, state.skyStrength);
     extraWorld.setCyclesSampling(state.adaptiveThreshold, state.filterGlossy);
+    weather.cloudsDirty = true;
   }
   syncWasmParams();
 
@@ -831,7 +838,7 @@ async function main() {
   function resetAccum() { state.sampleCount = 0; state.temporalValid = false; weather.cloudsDirty = true; state.needsDisplayRefresh = true; }
   function invalidateGiCache() { state.cacheDirty = true; resetAccum(); }
   function markCameraMotion() { state.sampleCount = 0; state.lastMoveAt = performance.now(); weather.cloudsDirty = true; state.needsDisplayRefresh = true; }
-  function touchDisplay() { state.needsDisplayRefresh = true; }
+  function touchDisplay() { state.needsDisplayRefresh = true; lastHudUpdate = 0; }
   if (state.viewTransform === 1) ensurePbrLut();
 
   function syncLevelUI() {
@@ -883,9 +890,15 @@ async function main() {
     state.inMotionMode = false;
     applyFogPreset(lvl);
     syncWaterForLevel(lvl);
-    if (lvl === 1) applyWeatherPreset('clear', true);
-    else if (WEATHER_PRESETS[weather.preset]) applyWeatherPreset(weather.preset, true);
-    else invalidateGiCache();
+    if (lvl === 1) {
+      if (weather.preset !== 'clear') weather.savedOutdoorPreset = weather.preset;
+      applyWeatherPreset('clear', true);
+    } else {
+      const restore = weather.savedOutdoorPreset || (WEATHER_PRESETS[weather.preset] ? weather.preset : null);
+      weather.savedOutdoorPreset = null;
+      if (restore && WEATHER_PRESETS[restore]) applyWeatherPreset(restore, true);
+      else invalidateGiCache();
+    }
     console.log(`[TURBO] Switched to L${lvl} (${meta.name}): ${triCount} tris -> ${bvhCount} nodes in ${(performance.now() - tStart).toFixed(1)}ms`);
     showToast(meta.toast);
   }
@@ -1103,13 +1116,10 @@ async function main() {
     syncWasmParams();
   });
 
+  let pendingSavePng = false;
   function savePng() {
-    renderFrame(false);
-    const a = document.createElement('a');
-    a.download = `cycles_turbo_${state.sampleCount}spp.png`;
-    a.href = canvas.toDataURL('image/png');
-    a.click();
-    showToast(`Saved ${state.sampleCount} SPP PNG`);
+    pendingSavePng = true;
+    state.needsDisplayRefresh = true;
   }
   $('btn-png').addEventListener('click', savePng);
 
@@ -1230,6 +1240,9 @@ async function main() {
     else if (e.code === 'Minus') { state.exposure = Math.max(-2.5, state.exposure - 0.15); $('rng-exp').value = state.exposure; $('val-exp').textContent = `${state.exposure >= 0 ? '+' : ''}${state.exposure.toFixed(2)} EV`; touchDisplay(); }
   });
   window.addEventListener('keyup', (e) => keys.delete(e.code));
+  const clearAllInputs = () => { keys.clear(); resetJoystick(); touchState.lookId = null; };
+  window.addEventListener('blur', clearAllInputs);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) clearAllInputs(); });
 
   syncLevelUI();
   $('loading').classList.add('hidden');
@@ -1248,6 +1261,7 @@ async function main() {
 
   function renderFrame(traceRays) {
     if (gpuBusy) return;
+    if (!traceRays && state.sampleCount === 0 && !state.temporalValid) return;
     gpuBusy = true;
 
     const nowMs = performance.now();
@@ -1560,6 +1574,17 @@ async function main() {
     lastGpuSubmitTime = performance.now();
     device.queue.submit([enc.finish()]);
     state.needsDisplayRefresh = false;
+
+    if (pendingSavePng) {
+      pendingSavePng = false;
+      try {
+        const a = document.createElement('a');
+        a.download = `cycles_turbo_${state.sampleCount}spp.png`;
+        a.href = canvas.toDataURL('image/png');
+        a.click();
+        showToast(`Saved ${state.sampleCount} SPP PNG`);
+      } catch (e) { console.warn('PNG capture error:', e); }
+    }
 
     const wasMotion = state.inMotionMode;
     const release = () => {

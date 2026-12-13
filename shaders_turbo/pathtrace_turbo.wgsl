@@ -2036,7 +2036,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Split Static-Backdrop + Live-Weather Optimization:
     // During live rain (standing still, no lightning flash), already-converged static pixels (~85% of screen!)
     // only check if a 3D raindrop streak intersects them this frame; if not, they skip all 6 bounces -> 3-4x FPS!
-    if (water_dyn && rain_live && !cb_motion && wu.lightning_flash <= 0.01 && u.sample_count > 16u && n_acc >= 20u && !px_dyn) {
+    if (water_dyn && rain_live && !cb_motion && u.aperture_radius <= 1e-5 && wu.lightning_flash <= 0.01 && u.sample_count > 16u && n_acc >= 20u && !px_dyn) {
         let g_depth = unpack2x16float(gbuf[px_idx].z).y;
         let ndc_x0 = ((f32(gid.x) + 0.5) / f32(u.width)) * 2.0 - 1.0;
         let ndc_y0 = 1.0 - ((f32(gid.y) + 0.5) / f32(u.height)) * 2.0;

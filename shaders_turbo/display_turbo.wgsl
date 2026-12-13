@@ -130,7 +130,8 @@ fn fetch_hdr(px: i32, py: i32) -> vec3<f32> {
     let p = hdr_f16[y * du.width + x];
     let xy = unpack2x16float(p.x);
     let zw = unpack2x16float(p.y);
-    return vec3<f32>(xy.x, xy.y, zw.x);
+    let c = vec3<f32>(xy.x, xy.y, zw.x);
+    return select(vec3<f32>(0.0), clamp(c, vec3<f32>(0.0), vec3<f32>(60000.0)), !any(c != c));
 }
 
 fn fetch_hdr_bilinear(uv: vec2<f32>) -> vec3<f32> {
