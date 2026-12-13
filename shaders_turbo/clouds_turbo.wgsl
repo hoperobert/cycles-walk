@@ -117,12 +117,12 @@ fn cloud_sample_hq(p_km: vec3<f32>, detail: bool) -> f32 {
     let billow = 1.0 - abs(fast_noise3(q * 1.48 + vec3<f32>(11.2, 3.4, 2.7)) * 2.0 - 1.0);
     shape = mix(shape, shape * (0.62 + 0.60 * billow), 0.58);
     let cov = clamp(wu.cloud_coverage, 0.0, 1.0);
-    let thresh = mix(0.84, 0.21, cov);
-    var d = smoothstep(thresh, min(thresh + 0.28, 0.99), shape * (0.76 + 0.44 * h_grad)) * h_grad;
+    let thresh = mix(0.84, 0.22, cov);
+    var d = smoothstep(thresh, min(thresh + 0.20, 0.99), shape * (0.78 + 0.44 * h_grad)) * h_grad;
     if (detail && d > 0.004) {
         let wisp1 = fast_noise3(q * 4.8 + wind_off * 1.4 + vec3<f32>(0.0, h * 1.5, 0.0));
         let wisp2 = fast_noise3(q * 9.6 - wind_off * 1.1 + vec3<f32>(3.2, h * 2.4, 7.1));
-        let erode = (1.0 - (wisp1 * 0.68 + wisp2 * 0.32)) * 0.26 * (1.0 - cov * 0.42);
+        let erode = (1.0 - (wisp1 * 0.68 + wisp2 * 0.32)) * 0.28 * (1.0 - cov * 0.40);
         d = max(d - erode, 0.0);
     }
     return d * wu.cloud_density;
@@ -172,10 +172,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let ds = (t_max_c - t0) / f32(steps);
             let phase = mix(hg_phase(cos_gamma, 0.74), hg_phase(cos_gamma, -0.24), 0.26) * 4.0 * PI;
             let warm_sunset = 1.0 - smoothstep(0.08, 0.42, sun_y);
-            let top_amb = mix(vec3<f32>(0.58, 0.68, 0.86), vec3<f32>(0.24, 0.28, 0.36), wu.cloud_darkness) * u.sky_strength;
-            let bot_amb_clear = mix(vec3<f32>(0.23, 0.28, 0.38), vec3<f32>(0.84, 0.42, 0.22), warm_sunset * 0.78);
+            let top_amb = mix(vec3<f32>(0.68, 0.78, 0.96), vec3<f32>(0.24, 0.28, 0.36), wu.cloud_darkness) * u.sky_strength;
+            let bot_amb_clear = mix(vec3<f32>(0.22, 0.28, 0.40), vec3<f32>(0.92, 0.44, 0.22), warm_sunset * 0.82);
             let bot_amb = mix(bot_amb_clear, vec3<f32>(0.09, 0.11, 0.15), wu.cloud_darkness) * u.sky_strength;
-            let sun_e = u.sun_color * (u.sun_strength * u.sky_strength * 0.20 * (1.0 - 0.62 * wu.cloud_darkness));
+            let sun_e = u.sun_color * (u.sun_strength * u.sky_strength * 0.30 * (1.0 - 0.64 * wu.cloud_darkness));
 
             // Interleaved gradient noise jitter (zero banding even at quarter-res!)
             let ign = fract(52.9829189 * fract(dot(vec2<f32>(gid.xy), vec2<f32>(0.06711056, 0.00583715))));
@@ -189,15 +189,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     let h = clamp((p_curved.y - CLOUD_BOT_KM) / (CLOUD_TOP_KM - CLOUD_BOT_KM), 0.0, 1.0);
                     let d_s1 = cloud_sample_hq(p_curved + u.sun_dir * 0.16, false);
                     let d_s2 = cloud_sample_hq(p_curved + u.sun_dir * 0.46, false);
-                    let tau_sun = d_s1 * 1.15 + d_s2 * 1.95;
-                    let atten_sun = max(exp(-tau_sun), 0.38 * exp(-tau_sun * 0.22));
-                    let powder = mix(1.0, 1.0 - 0.52 * exp(-d * ds * 9.5), 0.65);
+                    let tau_sun = d_s1 * 1.45 + d_s2 * 2.25;
+                    let atten_sun = max(exp(-tau_sun), 0.32 * exp(-tau_sun * 0.24));
+                    let powder = mix(1.0, 1.0 - 0.56 * exp(-d * ds * 10.5), 0.70);
                     var scatter = sun_e * (atten_sun * powder * phase) + mix(bot_amb, top_amb, clamp(h * 1.25, 0.0, 1.0));
                     if (wu.lightning_flash > 0.005) {
                         let bolt_loc = smoothstep(0.12, 0.65, d) * smoothstep(0.35, 0.95, fast_noise3(p_curved * 0.8 + vec3<f32>(wu.cloud_time * 0.1)));
                         scatter += vec3<f32>(0.70, 0.84, 1.45) * (wu.lightning_flash * (1.2 + 5.5 * bolt_loc));
                     }
-                    let sigma_t = d * 4.5;
+                    let sigma_t = d * 5.2;
                     let step_t = exp(-sigma_t * ds);
                     cloud_rad += cloud_trans * scatter * (1.0 - step_t);
                     cloud_trans *= step_t;
@@ -205,7 +205,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 }
                 t_cur += ds;
             }
-            let aerial = exp(-max(t0 - 1.5, 0.0) * 0.14);
+            let aerial = exp(-max(t0 - 2.0, 0.0) * 0.065);
             let horizon_mist = horizon * u.sky_strength;
             let cloud_final = mix(horizon_mist * (1.0 - cloud_trans), cloud_rad, aerial);
             sky = sky * cloud_trans + cloud_final;

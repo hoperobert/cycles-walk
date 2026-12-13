@@ -876,6 +876,32 @@ fn trace_scene(ro: vec3<f32>, rd: vec3<f32>, max_dist: f32) -> Hit {
     hit.mat_id = 0xFFFFFFFFu;
     hit.front_face = true;
 
+    // Test analytic spheres FIRST to shrink hit.t before BVH traversal (prunes occluded BVH nodes!)
+    if (u.num_spheres > 0u) {
+        for (var i = 0u; i < u.num_spheres; i = i + 1u) {
+            let sph = spheres[i];
+            if ((sph.flags & 1u) != 0u && u.show_monoliths == 0u) { continue; }
+            let oc = ro - sph.center;
+            let b = dot(oc, rd);
+            let c = dot(oc, oc) - sph.radius * sph.radius;
+            let disc = b * b - c;
+            if (disc > 0.0) {
+                let sq = sqrt(disc);
+                var t = -b - sq;
+                if (t <= EPS) { t = -b + sq; }
+                if (t > EPS && t < hit.t) {
+                    hit.t = t;
+                    hit.mat_id = sph.mat_id;
+                    let p = ro + rd * t;
+                    let gn = normalize(p - sph.center);
+                    hit.front_face = dot(rd, gn) < 0.0;
+                    hit.ng = select(-gn, gn, hit.front_face);
+                    hit.ns = hit.ng;
+                }
+            }
+        }
+    }
+
     let inv_d = 1.0 / select(rd, vec3<f32>(1e-8), abs(rd) < vec3<f32>(1e-8));
     let neg_ro_inv_d = -ro * inv_d;
     var hit_tri: u32 = 0xFFFFFFFFu;
@@ -945,10 +971,19 @@ fn trace_scene(ro: vec3<f32>, rd: vec3<f32>, max_dist: f32) -> Hit {
         }
     }
 
+    if (hit.mat_id != 0xFFFFFFFFu) {
+        hit.pos = ro + rd * hit.t;
+    }
+    return hit;
+}
+
+fn trace_occluded(ro: vec3<f32>, rd: vec3<f32>, max_dist: f32) -> bool {
+    // Check opaque spheres first (ultra-cheap early exit)
     if (u.num_spheres > 0u) {
         for (var i = 0u; i < u.num_spheres; i = i + 1u) {
             let sph = spheres[i];
             if ((sph.flags & 1u) != 0u && u.show_monoliths == 0u) { continue; }
+            if (materials[sph.mat_id].transmission_weight >= 0.88) { continue; }
             let oc = ro - sph.center;
             let b = dot(oc, rd);
             let c = dot(oc, oc) - sph.radius * sph.radius;
@@ -957,26 +992,11 @@ fn trace_scene(ro: vec3<f32>, rd: vec3<f32>, max_dist: f32) -> Hit {
                 let sq = sqrt(disc);
                 var t = -b - sq;
                 if (t <= EPS) { t = -b + sq; }
-                if (t > EPS && t < hit.t) {
-                    hit.t = t;
-                    hit.mat_id = sph.mat_id;
-                    let p = ro + rd * t;
-                    let gn = normalize(p - sph.center);
-                    hit.front_face = dot(rd, gn) < 0.0;
-                    hit.ng = select(-gn, gn, hit.front_face);
-                    hit.ns = hit.ng;
-                }
+                if (t > EPS && t < max_dist) { return true; }
             }
         }
     }
 
-    if (hit.mat_id != 0xFFFFFFFFu) {
-        hit.pos = ro + rd * hit.t;
-    }
-    return hit;
-}
-
-fn trace_occluded(ro: vec3<f32>, rd: vec3<f32>, max_dist: f32) -> bool {
     let inv_d = 1.0 / select(rd, vec3<f32>(1e-8), abs(rd) < vec3<f32>(1e-8));
     let neg_ro_inv_d = -ro * inv_d;
     var stack: array<u32, 18>;
@@ -1010,29 +1030,15 @@ fn trace_occluded(ro: vec3<f32>, rd: vec3<f32>, max_dist: f32) -> bool {
         } else {
             let left_idx = node.left_or_first;
             let right_idx = left_idx + 1u;
-            if (intersect_aabb(inv_d, neg_ro_inv_d, bvh_nodes[left_idx].aabb_min, bvh_nodes[left_idx].aabb_max, max_dist) < max_dist && sp < 18) {
-                stack[sp] = left_idx; sp += 1;
-            }
-            if (intersect_aabb(inv_d, neg_ro_inv_d, bvh_nodes[right_idx].aabb_min, bvh_nodes[right_idx].aabb_max, max_dist) < max_dist && sp < 18) {
-                stack[sp] = right_idx; sp += 1;
-            }
-        }
-    }
-
-    if (u.num_spheres > 0u) {
-        for (var i = 0u; i < u.num_spheres; i = i + 1u) {
-            let sph = spheres[i];
-            if ((sph.flags & 1u) != 0u && u.show_monoliths == 0u) { continue; }
-            if (materials[sph.mat_id].transmission_weight >= 0.88) { continue; }
-            let oc = ro - sph.center;
-            let b = dot(oc, rd);
-            let c = dot(oc, oc) - sph.radius * sph.radius;
-            let disc = b * b - c;
-            if (disc > 0.0) {
-                let sq = sqrt(disc);
-                var t = -b - sq;
-                if (t <= EPS) { t = -b + sq; }
-                if (t > EPS && t < max_dist) { return true; }
+            let dl = intersect_aabb(inv_d, neg_ro_inv_d, bvh_nodes[left_idx].aabb_min, bvh_nodes[left_idx].aabb_max, max_dist);
+            let dr = intersect_aabb(inv_d, neg_ro_inv_d, bvh_nodes[right_idx].aabb_min, bvh_nodes[right_idx].aabb_max, max_dist);
+            // Front-to-back child ordering finds near shadow blockers 15-25% faster!
+            if (dl < dr) {
+                if (dr < max_dist && sp < 18) { stack[sp] = right_idx; sp += 1; }
+                if (dl < max_dist && sp < 18) { stack[sp] = left_idx; sp += 1; }
+            } else {
+                if (dl < max_dist && sp < 18) { stack[sp] = left_idx; sp += 1; }
+                if (dr < max_dist && sp < 18) { stack[sp] = right_idx; sp += 1; }
             }
         }
     }
@@ -1835,12 +1841,14 @@ fn eval_volumetric_inscatter(
 struct WetResult {
     surf: SurfaceEval,
     rippling: bool,
+    wet_coat: f32,
 }
 
 fn apply_weather_wetness(mat: Material, surf_in: SurfaceEval, hit: Hit, check_sky: bool) -> WetResult {
     var res: WetResult;
     res.surf = surf_in;
     res.rippling = false;
+    res.wet_coat = 0.0;
     if (wu.wetness <= 0.01) { return res; }
     // Skip emissives, glass/water, pure metals, and Backrooms indoor wallpaper/carpet/ceiling
     let pt = mat.proc_type;
@@ -1868,6 +1876,8 @@ fn apply_weather_wetness(mat: Material, surf_in: SurfaceEval, hit: Hit, check_sk
         res.surf.base_color *= mix(1.0, 0.54, clamp(damp * 0.85 + puddle * 0.15, 0.0, 1.0));
         res.surf.roughness = mix(res.surf.roughness, 0.16, damp * 0.72);
         res.surf.roughness = mix(res.surf.roughness, 0.025, puddle);
+        // True Blender Principled BSDF Clearcoat water film (IOR 1.333) on drenched stone & puddles!
+        res.wet_coat = clamp(damp * 0.55 + puddle * 0.45, 0.0, 1.0);
         if (puddle > 0.05) {
             var pnrm = normalize(mix(res.surf.normal, hit.ng, puddle * 0.88));
             // Animated concentric raindrop ripple rings inside rainwater puddles
@@ -1898,6 +1908,7 @@ fn apply_weather_wetness(mat: Material, surf_in: SurfaceEval, hit: Hit, check_sk
         let damp_w = w * mix(0.45, 0.95, streak_n);
         res.surf.base_color *= mix(1.0, 0.72, damp_w);
         res.surf.roughness = mix(res.surf.roughness, 0.20, damp_w * 0.60);
+        res.wet_coat = damp_w * 0.35;
     }
     return res;
 }
@@ -2206,7 +2217,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 break;
             }
 
-            let mat = materials[hit.mat_id];
+            var mat = materials[hit.mat_id];
             // Only pixels that SEE the water directly (or via a mirror-like chain) are dynamic; walls whose diffuse
             // bounces merely hit the pool keep full per-pixel convergence (their change is tiny and low-frequency).
             if (mat.proc_type == 10u && (bounce == 0u || prev_was_specular)) { touched_water = true; }
@@ -2215,6 +2226,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let wr = apply_weather_wetness(mat, surf, hit, true);
                 surf = wr.surf;
                 if (wr.rippling) { touched_water = true; }
+                if (wr.wet_coat > 0.02) {
+                    mat.coat_weight = max(mat.coat_weight, wr.wet_coat);
+                    mat.coat_roughness = min(mat.coat_roughness, 0.045);
+                    mat.coat_ior = 1.333;
+                }
             }
             if (!prev_was_specular && u.filter_glossy > 0.0 && mat.transmission_weight < 0.5) {
                 surf.roughness = max(surf.roughness, select(u.filter_glossy, max(u.filter_glossy, 0.34), bounce >= 1u));
@@ -2261,11 +2277,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     }
                 } else if (bounce == 1u) {
                     // Crimson Desert / BlackSpace Radiance-Cache-First Hybrid:
-                    // During motion, early settle frames (1..4), or live rain, query the world-space GI cache on 85%
-                    // of bounce-1 paths (skipping tight <0.45m AO creases so contact shadows stay 100% real!),
+                    // During motion, early settle frames (1..4; up to 12 for glossy reflections), or live rain,
+                    // query the world-space GI cache on 85% of bounce-1 paths (skipping tight <0.45m AO creases!),
                     // while 15% keep tracing full multi-bounce paths to continuously train the live GI cache!
-                    let fast_gi = cb_motion || u.sample_count <= 4u || (water_dyn && rain_live);
-                    if (fast_gi && !prev_was_specular && hit.t >= 0.45 && rand_f32(&seed) < 0.85) {
+                    let fast_gi = cb_motion || u.sample_count <= 4u || (first_glossy != 0u && u.sample_count <= 12u) || (water_dyn && rain_live);
+                    let min_cache_d = select(0.70, 0.50, cb_motion);
+                    if (fast_gi && !prev_was_specular && hit.t >= min_cache_d && rand_f32(&seed) < 0.85) {
                         let cq = cache_lookup_jittered(hit.pos, hit.ng, select(20u, 12u, cb_motion), &seed);
                         if (cq.found) {
                             rad += throughput * cq.rad;

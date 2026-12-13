@@ -1345,9 +1345,9 @@ async function main() {
           runTemporal = true; temporalMode = 0; useTempForDenoise = true;
         } else if (state.inMotionMode) {
           runTemporal = true; temporalMode = 1; useTempForDenoise = true;
-        } else if (state.sampleCount <= 7) {
-          runTemporal = true; temporalMode = 2; useTempForDenoise = true;
         } else if (state.sampleCount <= 12) {
+          runTemporal = true; temporalMode = 2; useTempForDenoise = true;
+        } else if (state.sampleCount <= 16) {
           runTemporal = true; temporalMode = 0; useTempForDenoise = false;
         } else {
           runTemporal = false; useTempForDenoise = false;

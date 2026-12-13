@@ -261,15 +261,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             out_sp = select(cur_val, mix(cur_val, sp_sum / max(sp_w, 1e-5), 0.72), sp_w > 1e-4 && (cg.demod != 0u || cg.is_glossy));
         }
     } else {
-        // Mode 2: Seamless Settle Handoff (frames 1..7 after stopping -> decays moving history to 0% smoothly!)
-        // tu.frame_index holds current settled sample_count (1..7)
+        // Mode 2: Seamless Settle Handoff (frames 1..12 after stopping -> decays moving history to 0% smoothly!)
+        // tu.frame_index holds current settled sample_count (1..12)
         let settle_n = max(f32(tu.frame_index), 1.0);
         if (hist_valid) {
-            let w_prev = clamp(1.0 - settle_n / 8.0, 0.0, 0.72);
+            let w_prev = clamp(1.0 - settle_n / 13.0, 0.0, 0.78);
             out_sp = mix(cur_val, hist_val, w_prev);
             out_len = max(settle_n, prev_len * w_prev + settle_n);
         } else {
-            out_sp = cur_val;
+            out_sp = select(cur_val, mix(cur_val, sp_sum / max(sp_w, 1e-5), 0.55), sp_w > 1e-4 && settle_n <= 2.0 && (cg.demod != 0u || cg.is_glossy));
             out_len = settle_n;
         }
     }

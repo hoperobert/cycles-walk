@@ -155,7 +155,8 @@ fn pass_h(
     let c_demod = c_dm.y;
     let spp_f = max(c_dm.z, 1.0);
     let c_glossy = c_dm.w;
-    let t_settle = clamp((spp_f - 1.0) / 14.0, 0.0, 1.0);
+    // Gentler settle curve on glossy reflections (28 SPP vs 14 SPP diffuse) -> kills mid-distance grazing marble sparkle!
+    let t_settle = clamp((spp_f - 1.0) / select(14.0, 28.0, c_glossy > 0.5), 0.0, 1.0);
     // Multi-scale Crimson-Desert / À-Trous kernel: wide +-8px on low-SPP diffuse irradiance, tight +-4px on glossy/settled!
     let use_wide = c_demod > 0.5 && spp_f < 18.0;
     let offs_w = array<i32, 9>(-8, -5, -3, -1, 0, 1, 3, 5, 8);
@@ -196,7 +197,7 @@ fn pass_h(
         }
     }
 
-    let sigma_c = select(select(2.2 / sqrt(spp_f) + 0.18, 2.8 / sqrt(spp_f) + 0.24, c_glossy > 0.5), 4.4 / pow(spp_f, 0.42) + 0.28, c_demod > 0.5);
+    let sigma_c = select(select(2.2 / sqrt(spp_f) + 0.18, 3.2 / pow(spp_f, 0.45) + 0.28, c_glossy > 0.5), 4.4 / pow(spp_f, 0.42) + 0.28, c_demod > 0.5);
     let sigma_d = max(0.08 * c_d, 0.06);
     let center_l = log2(luma(guide_val) + 0.05);
 
@@ -249,14 +250,14 @@ fn pass_v(
     let c_demod = c_dm.y;
     let spp_f = max(c_dm.z, 1.0);
     let c_glossy = c_dm.w;
-    let t_settle = clamp((spp_f - 1.0) / 14.0, 0.0, 1.0);
+    let t_settle = clamp((spp_f - 1.0) / select(14.0, 28.0, c_glossy > 0.5), 0.0, 1.0);
     let use_wide = c_demod > 0.5 && spp_f < 18.0;
     let offs_w = array<i32, 9>(-8, -5, -3, -1, 0, 1, 3, 5, 8);
     let offs_t = array<i32, 9>(-4, -3, -2, -1, 0, 1, 2, 3, 4);
     let kw_wide = array<f32, 9>(0.07, 0.11, 0.14, 0.17, 0.18, 0.17, 0.14, 0.11, 0.07);
     let kw_tight = array<f32, 9>(0.02, 0.05, 0.11, 0.21, 0.32, 0.21, 0.11, 0.05, 0.02);
 
-    let sigma_c = select(select(2.2 / sqrt(spp_f) + 0.18, 2.8 / sqrt(spp_f) + 0.24, c_glossy > 0.5), 4.4 / pow(spp_f, 0.42) + 0.28, c_demod > 0.5);
+    let sigma_c = select(select(2.2 / sqrt(spp_f) + 0.18, 3.2 / pow(spp_f, 0.45) + 0.28, c_glossy > 0.5), 4.4 / pow(spp_f, 0.42) + 0.28, c_demod > 0.5);
     let sigma_d = max(0.08 * c_d, 0.06);
     let center_l = log2(luma(center_val) + 0.05);
 
