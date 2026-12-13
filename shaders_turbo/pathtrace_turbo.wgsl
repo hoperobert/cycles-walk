@@ -1436,7 +1436,7 @@ fn eval_principled_bsdf(mat: Material, surf: SurfaceEval, wo: vec3<f32>, wi: vec
 // Nishita Physical Sky + Blender Volumetric Cloud Shell + Real Cloud Shadows
 // ============================================================================
 const CLOUD_BOT_KM: f32 = 0.42;
-const CLOUD_TOP_KM: f32 = 1.08;
+const CLOUD_TOP_KM: f32 = 1.12;
 
 fn cloud_sample(p_km: vec3<f32>, detail: bool) -> f32 {
     let h = clamp((p_km.y - CLOUD_BOT_KM) / (CLOUD_TOP_KM - CLOUD_BOT_KM), 0.0, 1.0);
@@ -1506,13 +1506,13 @@ fn eval_nishita_sky_ex(rd: vec3<f32>, include_sun_disk: bool, bounce: u32, jitte
             let is_primary = bounce == 0u;
             let steps = select(3u, 10u, is_primary);
             let ds = (t_max_c - t0) / f32(steps);
-            let phase = mix(hg_phase(cos_gamma, 0.72), hg_phase(cos_gamma, -0.22), 0.28) * 4.0 * PI;
-            // Cloud top & underside ambient lighting (warm golden glow at sunset, cool slate in storms)
+            let phase = mix(hg_phase(cos_gamma, 0.74), hg_phase(cos_gamma, -0.24), 0.26) * 4.0 * PI;
+            // Cloud top & underside ambient lighting (1:1 match with clouds_turbo.wgsl -> reflected clouds match sky!)
             let warm_sunset = 1.0 - smoothstep(0.08, 0.42, sun_y);
-            let top_amb = mix(vec3<f32>(0.55, 0.66, 0.84), vec3<f32>(0.24, 0.28, 0.36), wu.cloud_darkness) * u.sky_strength;
-            let bot_amb_clear = mix(vec3<f32>(0.24, 0.29, 0.38), vec3<f32>(0.78, 0.40, 0.22), warm_sunset * 0.75);
+            let top_amb = mix(vec3<f32>(0.68, 0.78, 0.96), vec3<f32>(0.24, 0.28, 0.36), wu.cloud_darkness) * u.sky_strength;
+            let bot_amb_clear = mix(vec3<f32>(0.22, 0.28, 0.40), vec3<f32>(0.92, 0.44, 0.22), warm_sunset * 0.82);
             let bot_amb = mix(bot_amb_clear, vec3<f32>(0.09, 0.11, 0.15), wu.cloud_darkness) * u.sky_strength;
-            let sun_e = u.sun_color * (u.sun_strength * u.sky_strength * 0.19 * (1.0 - 0.62 * wu.cloud_darkness));
+            let sun_e = u.sun_color * (u.sun_strength * u.sky_strength * 0.30 * (1.0 - 0.64 * wu.cloud_darkness));
 
             var cloud_rad = vec3<f32>(0.0);
             var t_cur = t0 + ds * clamp(jitter, 0.0, 0.99);
@@ -1539,7 +1539,7 @@ fn eval_nishita_sky_ex(rd: vec3<f32>, include_sun_disk: bool, bounce: u32, jitte
                         let bolt_loc = smoothstep(0.12, 0.65, d) * smoothstep(0.35, 0.95, fast_noise3(p_curved * 0.8 + vec3<f32>(wu.cloud_time * 0.1)));
                         scatter += vec3<f32>(0.70, 0.84, 1.45) * (wu.lightning_flash * (1.2 + 5.5 * bolt_loc));
                     }
-                    let sigma_t = d * 4.4;
+                    let sigma_t = d * 5.2;
                     let step_t = exp(-sigma_t * ds);
                     cloud_rad += cloud_trans * scatter * (1.0 - step_t);
                     cloud_trans *= step_t;
@@ -1547,8 +1547,8 @@ fn eval_nishita_sky_ex(rd: vec3<f32>, include_sun_disk: bool, bounce: u32, jitte
                 }
                 t_cur += ds;
             }
-            // Aerial perspective fade near distant horizon
-            let aerial = exp(-max(t0 - 1.5, 0.0) * 0.14);
+            // Aerial perspective fade near distant horizon (1:1 match with clouds_turbo.wgsl)
+            let aerial = exp(-max(t0 - 2.0, 0.0) * 0.065);
             let horizon_mist = horizon * u.sky_strength;
             let cloud_final = mix(horizon_mist * (1.0 - cloud_trans), cloud_rad, aerial);
             sky = sky * cloud_trans + cloud_final;
@@ -2351,7 +2351,7 @@ fn main(
     //   1) Static converged pixels (~85% of screen during live rain) only check rain streak intersection -> skip 5 bounces!
     //   2) Settled live puddle pixels (`px_dyn && n_acc >= 6u`) update on alternating coherent warps -> 2x faster RAIN LIVE FPS!
     if (!ping_pong && water_dyn && rain_live && !cb_motion && u.aperture_radius <= 1e-5 && wu.lightning_flash <= 0.01 && u.sample_count > 12u) {
-        if (n_acc >= 12u && !px_dyn) {
+        if (n_acc >= 32u && !px_dyn) {
             let g_depth = unpack2x16float(gbuf[px_idx].z).y;
             let ndc_x0 = ((f32(gid.x) + 0.5) / f32(u.width)) * 2.0 - 1.0;
             let ndc_y0 = 1.0 - ((f32(gid.y) + 0.5) / f32(u.height)) * 2.0;

@@ -1887,6 +1887,12 @@ export class TurboExtraWorldController {
       return d2 > 1e-8 ? 1 : 0;
     }
 
+    // Preserve exact artistic camera bookmark heights (e.g. low 0.68m puddle shot, elevated crystal core view)
+    // until the player actively walks or jumps!
+    if (this.grounded && !jump && Math.abs(moveFwd) < 1e-4 && Math.abs(moveRight) < 1e-4) {
+      return 0;
+    }
+
     const flatFwd = norm3(Math.sin(this.yaw), 0, Math.cos(this.yaw));
     const flatRight = norm3(...cross3([0, 1, 0], flatFwd));
     let wx = flatFwd[0] * moveFwd + flatRight[0] * moveRight;

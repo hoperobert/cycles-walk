@@ -4,7 +4,7 @@
 // paired with Online GPU vMF Path Guiding, World-Space GI Cache, Sobol-Burley QMC,
 // Multiscatter GGX, packed f16/u8 G-Buffer & HDR buffers, 2-pass separable denoiser, & FidelityFX CAS!
 
-import { TURBO_EXTRA_LEVELS, TurboExtraWorldController } from './scenes_turbo.js?v=26';
+import { TURBO_EXTRA_LEVELS, TurboExtraWorldController } from './scenes_turbo.js?v=27';
 
 const VIEW_NAMES = [
   'AgX (Blender 5.3)',
@@ -258,7 +258,7 @@ async function main() {
 
   // 3. Compile TURBO WGSL shaders (PathTrace + SVGF Temporal Reprojection + On-Chip SRAM Denoise + OCIO Display)
   setStatus('Compiling Turbo SVGF-RT + vMF + f16 WGSL pipelines...');
-  const SHADER_VER = 'v=26';
+  const SHADER_VER = 'v=27';
   const [ptWgsl, tmpWgsl, dnWgsl, dispWgsl, waterWgsl, cloudWgsl] = await Promise.all([
     loadText(`../shaders_turbo/pathtrace_turbo.wgsl?${SHADER_VER}`),
     loadText(`../shaders_turbo/temporal_turbo.wgsl?${SHADER_VER}`),
@@ -1240,8 +1240,8 @@ async function main() {
     }
   }, { passive: false });
   const endLook = (e) => { for (const t of e.changedTouches) { if (t.identifier === touchState.lookId) touchState.lookId = null; } };
-  canvas.addEventListener('touchend', endLook);
-  canvas.addEventListener('touchcancel', endLook);
+  window.addEventListener('touchend', endLook);
+  window.addEventListener('touchcancel', endLook);
 
   window.addEventListener('keydown', (e) => {
     const tag = document.activeElement ? document.activeElement.tagName : '';
@@ -1299,6 +1299,7 @@ async function main() {
   let inFlightFrames = 0;
   let lastRenderTime = performance.now();
   let lastGpuSubmitTime = performance.now();
+  let lastGpuDoneAt = performance.now();
   let lastGpuFrameMs = 16;
   let lastScaleStepAt = 0;
   let releaseCooldownMs = 45;
@@ -1666,13 +1667,16 @@ async function main() {
     const wasMotion = state.inMotionMode;
     const submitAt = lastGpuSubmitTime;
     const release = () => {
-      const frameMs = performance.now() - submitAt;
+      const doneAt = performance.now();
+      // Measure true per-frame GPU duration (not 2x queued latency under double-buffered inFlightFrames=2!)
+      const frameMs = Math.max(1.0, doneAt - Math.max(submitAt, lastGpuDoneAt));
+      lastGpuDoneAt = doneAt;
       lastGpuFrameMs = lastGpuFrameMs * 0.65 + frameMs * 0.35;
       if (wasMotion) releaseCooldownMs = Math.max(35, Math.min(90, releaseCooldownMs * 0.8 + frameMs * 2.0 * 0.2));
       // Quantized Hysteresis Governor. With SVGF ON it first lowers the periphery SHADING RATE (VRS-PT),
       // and keeps 100% native pixel sharpness across moving & settled!
-      if (wasMotion && state.autoFps && (performance.now() - lastScaleStepAt) > 350) {
-        const gpuMs = performance.now() - submitAt;
+      if (wasMotion && state.autoFps && (doneAt - lastScaleStepAt) > 350) {
+        const gpuMs = frameMs;
         const targetMs = isTouch ? 15.8 : 14.5;
         const ladder = state.realTimeSvgf
           ? [[1.00, true], [1.00, false]]

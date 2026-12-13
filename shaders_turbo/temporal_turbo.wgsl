@@ -207,7 +207,7 @@ fn main(
     let surf_pos = select(tu.cur_pos + rd_cur * cg.depth, tu.prev_pos + rd_cur * 1000.0, is_sky);
     let cam_delta = length(tu.cur_pos - tu.prev_pos);
     let eff_refl_enc = select(cg.refl_enc, select(0.0, refl_sum / max(refl_w, 1e-5), refl_w > 1e-4), is_inactive_cb && cg.is_glossy);
-    let use_virt = cg.is_glossy && !is_sky && eff_refl_enc > 0.02 && cam_delta > 0.002;
+    let use_virt = cg.is_glossy && !is_sky && abs(cg.normal.y) > 0.85 && eff_refl_enc > 0.02 && cam_delta > 0.002;
     let refl_t = clamp(6.0 * eff_refl_enc / max(1.0 - eff_refl_enc, 0.02), 0.25, 36.0);
     let virt_pos = tu.cur_pos + rd_cur * (cg.depth + refl_t);
 
@@ -287,7 +287,8 @@ fn main(
                             let s_ndc_y = 1.0 - ((f32(sy) + 0.5) / f32(tu.prev_height)) * 2.0;
                             let prev_rd = normalize(tu.prev_fwd + tu.prev_right * (s_ndc_x * tu.prev_half_w) + tu.prev_up * (s_ndc_y * tu.prev_half_h));
                             let prev_surf = tu.prev_pos + prev_rd * pg.depth;
-                            ok_geo = abs(dot(prev_surf - surf_pos, cg.normal)) < 0.12;
+                            let shift_d = length(prev_surf - surf_pos);
+                            ok_geo = abs(dot(prev_surf - surf_pos, cg.normal)) < max(0.18, 0.05 * shift_d);
                         } else {
                             ok_geo = abs(expected_prev_d - pg.depth) < d_tol;
                         }
