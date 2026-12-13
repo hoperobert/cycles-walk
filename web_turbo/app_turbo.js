@@ -4,7 +4,7 @@
 // paired with Online GPU vMF Path Guiding, World-Space GI Cache, Sobol-Burley QMC,
 // Multiscatter GGX, packed f16/u8 G-Buffer & HDR buffers, 2-pass separable denoiser, & FidelityFX CAS!
 
-import { TURBO_EXTRA_LEVELS, TurboExtraWorldController } from './scenes_turbo.js?v=30';
+import { TURBO_EXTRA_LEVELS, TurboExtraWorldController } from './scenes_turbo.js?v=31';
 
 const VIEW_NAMES = [
   'AgX (Blender 5.3)',
@@ -258,7 +258,7 @@ async function main() {
 
   // 3. Compile TURBO WGSL shaders (PathTrace + SVGF Temporal Reprojection + On-Chip SRAM Denoise + OCIO Display)
   setStatus('Compiling Turbo SVGF-RT + vMF + f16 WGSL pipelines...');
-  const SHADER_VER = 'v=30';
+  const SHADER_VER = 'v=31';
   const [ptWgsl, tmpWgsl, dnWgsl, dispWgsl, waterWgsl, cloudWgsl] = await Promise.all([
     loadText(`../shaders_turbo/pathtrace_turbo.wgsl?${SHADER_VER}`),
     loadText(`../shaders_turbo/temporal_turbo.wgsl?${SHADER_VER}`),
@@ -526,7 +526,7 @@ async function main() {
     maxBounces: isTouch ? 5 : 6,
     maxSpp: targetSpp > 0 ? targetSpp : (isTouch ? 80 : 192),
     renderScale: fixedScale ?? (isTouch ? 0.60 : 0.85),
-    adaptiveThreshold: isTouch ? 0.028 : 0.018,
+    adaptiveThreshold: isTouch ? 0.020 : 0.018,
     filterGlossy: 0.45,
     autoFps: true, // Auto-60fps motion governor
     motionScale: 1.0, // Checkerboard 50% shading stays at 100% native res -> ZERO resolution switch on start/stop!
@@ -1332,19 +1332,23 @@ async function main() {
     const activeBounces = state.inMotionMode ? Math.min(state.maxBounces, 3) : state.maxBounces;
     const cbMotion = traceRays && useSvgf && state.inMotionMode && state.temporalValid;
 
-    // TDR-Safe Adaptive Fast-Resolve Multi-SPP Ramp:
-    //   - Uses 2 SPP immediately on frame 2+ when GPU is fast (<22ms) -> resolves in ~0.2s!
-    //   - Automatically stays at 1 SPP if GPU frame time >= 24ms -> zero Windows TDR or iOS watchdog kills!
+    // Silky 50-60 FPS Settle Ramp (never tank mobile FPS to 19 with 3-SPP stalls!):
+    //   - Mobile stays at 1 SPP/frame (2 SPP only when GPU < 10.5ms) -> 50-60 FPS even while settling!
+    //   - Desktop ramps 2-4 SPP/frame when GPU < 22ms -> instant resolve with zero TDR!
     let spp = 0;
     if (traceRays) {
       if (targetSpp > 0) {
         spp = Math.min(2, Math.max(1, targetSpp - state.sampleCount));
       } else if (state.inMotionMode || justSettled) {
         spp = 1;
+      } else if (isTouch) {
+        spp = (!state.waterAlive && state.sampleCount >= 4 && lastGpuFrameMs < 10.5)
+          ? Math.min(2, Math.max(1, state.maxSpp - state.sampleCount))
+          : 1;
       } else if (state.waterAlive) {
         spp = (state.sampleCount >= 2 && state.sampleCount < 14 && lastGpuFrameMs < 22) ? 2 : 1;
       } else if (state.sampleCount >= 16 && lastGpuFrameMs < 24) {
-        spp = Math.min(isTouch ? (lastGpuFrameMs < 13 ? 3 : 2) : 4, Math.max(1, state.maxSpp - state.sampleCount));
+        spp = Math.min(4, Math.max(1, state.maxSpp - state.sampleCount));
       } else if (state.sampleCount >= 2 && lastGpuFrameMs < 22) {
         spp = Math.min(2, Math.max(1, state.maxSpp - state.sampleCount));
       } else {

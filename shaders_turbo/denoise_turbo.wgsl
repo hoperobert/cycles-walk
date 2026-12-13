@@ -249,6 +249,7 @@ fn pass_h(
         }
     }
     var var_boost = 0.0;
+    var noisy_dark = false;
     if (cnt >= 2.0 && c_glossy < 0.5) {
         let mean = m1 / cnt;
         let std_v = sqrt(max(m2 / cnt - mean * mean, vec3<f32>(0.0)));
@@ -258,7 +259,9 @@ fn pass_h(
         let vr_l = log2(luma(sh_v[c_slot + 1u]) + 0.05);
         let step_edge = abs(vl_l - vr_l);
         let noise_excess = max(l_std - step_edge * 0.55, 0.0);
-        var_boost = clamp(noise_excess * 1.15 * (1.0 - t_settle * 0.75), 0.0, 1.35);
+        // Variance-driven boost stays ACTIVE on still-noisy dark alcoves even at 60+ SPP (0.0 on clean sunlit walls!)
+        var_boost = clamp(noise_excess * 1.45, 0.0, 1.65);
+        noisy_dark = (c_demod > 0.5) && (noise_excess > 0.14);
         if (spp_f <= 2.5) {
             let ff_hi = max(mean * 3.5 + std_v * 3.0, mean + std_v * 4.5) + vec3<f32>(0.25);
             center_val = min(center_val, ff_hi);
@@ -269,26 +272,28 @@ fn pass_h(
         }
     }
 
-    // SVGF Edge-Stopping sigma_c: sweet-spot Reinhard RGB sigma on mirror puddles -> dissolves dots while keeping cyan/magenta 100% separate!
+    // SVGF Edge-Stopping sigma_c: crisp on clean sunlit walls, silky noise-free in dark alcoves at ALL SPP!
     let inv_sq = inverseSqrt(spp_f);
-    let sigma_c = select(select(1.15 * inv_sq + 0.10, 0.30 * inv_sq + 0.065, c_glossy > 0.5), 1.55 * inv_sq + 0.14 + var_boost, c_demod > 0.5);
+    let sigma_c = select(select(1.15 * inv_sq + 0.10, 0.30 * inv_sq + 0.065, c_glossy > 0.5), 1.85 * inv_sq + 0.18 + var_boost, c_demod > 0.5);
     let sigma_d = max(0.08 * c_d, 0.06);
     let center_l = log2(luma(guide_val) + 0.05);
 
     let kw_glossy = array<f32, 9>(0.0, 0.0, 0.09, 0.22, 0.38, 0.22, 0.09, 0.0, 0.0);
-    let kw_c = select(mix(kw_wide[4], kw_tight[4], t_settle), kw_glossy[4], c_glossy > 0.5);
+    let eff_t = select(t_settle, min(t_settle, 0.35), noisy_dark);
+    let kw_c = select(mix(kw_wide[4], kw_tight[4], eff_t), kw_glossy[4], c_glossy > 0.5);
     var sum_c = center_val * kw_c;
     var sum_w = kw_c;
 
-    // Glossy puddles & converged (>=14 SPP) always use razor-sharp 5-tap (+-2px) kernel -> 45% faster & crystal-clear reflections!
-    let fast_5 = spp_f >= 14.0 || c_glossy > 0.5;
+    // Converged clean pixels (>=14 SPP & low variance) & glossy puddles use fast 5-tap; still-noisy dark alcoves keep full 9-tap!
+    let fast_5 = (spp_f >= 14.0 && !noisy_dark) || c_glossy > 0.5;
     let k_lo = select(0, 2, fast_5);
     let k_hi = select(9, 7, fast_5);
+    let use_w_eff = use_wide || noisy_dark;
     for (var k = k_lo; k < k_hi; k = k + 1) {
         if (k == 4) { continue; }
-        let off = select(offs_t[k], offs_w[k], use_wide);
+        let off = select(offs_t[k], offs_w[k], use_w_eff);
         let s_slot = u32(i32(c_slot) + off);
-        let kw = select(mix(kw_wide[k], kw_tight[k], t_settle), kw_glossy[k], c_glossy > 0.5);
+        let kw = select(mix(kw_wide[k], kw_tight[k], eff_t), kw_glossy[k], c_glossy > 0.5);
         let w = kw * edge_weight_sh(c_n, c_a, c_d, c_demod, c_glossy, center_l, center_val, s_slot, sigma_c, sigma_d);
         sum_c += sh_v[s_slot] * w;
         sum_w += w;
@@ -339,31 +344,35 @@ fn pass_v(
     let kw_wide = array<f32, 9>(0.05, 0.10, 0.14, 0.18, 0.20, 0.18, 0.14, 0.10, 0.05);
     let kw_tight = array<f32, 9>(0.02, 0.05, 0.11, 0.21, 0.32, 0.21, 0.11, 0.05, 0.02);
 
-    // Vertical rank-order firefly despeckler + local variance boost (completes 2D H+V speckle elimination!)
+    // Vertical rank-order firefly despeckler + local variance boost (stays active in noisy dark alcoves at ALL SPP!)
     var v_boost = 0.0;
-    if ((c_demod > 0.5 && spp_f < 32.0) || (c_glossy > 0.5 && spp_f < 5.0)) {
+    var noisy_dark_v = false;
+    if ((c_demod > 0.5) || (c_glossy > 0.5 && spp_f < 5.0)) {
         let vu = sh_v[c_slot - 1u];
         let vd = sh_v[c_slot + 1u];
         let nu_ok = abs(c_demod - sh_dm[c_slot - 1u].y) < 0.5 && abs(c_glossy - sh_dm[c_slot - 1u].w) < 0.5 && dot(c_n, sh_n[c_slot - 1u]) > 0.85 && abs(c_d - sh_dm[c_slot - 1u].x) < max(0.10 * c_d, 0.08);
         let nd_ok = abs(c_demod - sh_dm[c_slot + 1u].y) < 0.5 && abs(c_glossy - sh_dm[c_slot + 1u].w) < 0.5 && dot(c_n, sh_n[c_slot + 1u]) > 0.85 && abs(c_d - sh_dm[c_slot + 1u].x) < max(0.10 * c_d, 0.08);
         if (nu_ok && nd_ok) {
             if (c_demod > 0.5) {
-                var nb_hi = max(vu, vd);
-                if (spp_f < 18.0) {
-                    let vu2 = sh_v[c_slot - 2u];
-                    let vd2 = sh_v[c_slot + 2u];
-                    let nu2_ok = abs(c_demod - sh_dm[c_slot - 2u].y) < 0.5 && dot(c_n, sh_n[c_slot - 2u]) > 0.85 && abs(c_d - sh_dm[c_slot - 2u].x) < max(0.12 * c_d, 0.10);
-                    let nd2_ok = abs(c_demod - sh_dm[c_slot + 2u].y) < 0.5 && dot(c_n, sh_n[c_slot + 2u]) > 0.85 && abs(c_d - sh_dm[c_slot + 2u].x) < max(0.12 * c_d, 0.10);
-                    if (nu2_ok && nd2_ok) {
-                        nb_hi = min(nb_hi, max(vu2, vd2) * 1.35 + vec3<f32>(0.05));
+                if (spp_f < 48.0) {
+                    var nb_hi = max(vu, vd);
+                    if (spp_f < 18.0) {
+                        let vu2 = sh_v[c_slot - 2u];
+                        let vd2 = sh_v[c_slot + 2u];
+                        let nu2_ok = abs(c_demod - sh_dm[c_slot - 2u].y) < 0.5 && dot(c_n, sh_n[c_slot - 2u]) > 0.85 && abs(c_d - sh_dm[c_slot - 2u].x) < max(0.12 * c_d, 0.10);
+                        let nd2_ok = abs(c_demod - sh_dm[c_slot + 2u].y) < 0.5 && dot(c_n, sh_n[c_slot + 2u]) > 0.85 && abs(c_d - sh_dm[c_slot + 2u].x) < max(0.12 * c_d, 0.10);
+                        if (nu2_ok && nd2_ok) {
+                            nb_hi = min(nb_hi, max(vu2, vd2) * 1.35 + vec3<f32>(0.05));
+                        }
                     }
+                    center_val = min(center_val, nb_hi * mix(2.0, 3.4, t_settle) + vec3<f32>(0.06));
                 }
-                center_val = min(center_val, nb_hi * mix(2.0, 3.4, t_settle) + vec3<f32>(0.06));
                 let lu = log2(luma(vu) + 0.05);
                 let ld = log2(luma(vd) + 0.05);
                 let lc = log2(luma(center_val) + 0.05);
                 let spike_v = abs(lc - 0.5 * (lu + ld)) - abs(lu - ld) * 0.5;
-                v_boost = clamp(max(spike_v, 0.0) * 1.1 * (1.0 - t_settle * 0.75), 0.0, 1.15);
+                v_boost = clamp(max(spike_v, 0.0) * 1.4, 0.0, 1.5);
+                noisy_dark_v = spike_v > 0.12;
             } else {
                 center_val = min(center_val, max(vu, vd) * 2.6 + vec3<f32>(0.18));
             }
@@ -371,23 +380,25 @@ fn pass_v(
     }
 
     let inv_sq = inverseSqrt(spp_f);
-    let sigma_c = select(select(1.15 * inv_sq + 0.10, 0.30 * inv_sq + 0.065, c_glossy > 0.5), 1.55 * inv_sq + 0.14 + v_boost, c_demod > 0.5);
+    let sigma_c = select(select(1.15 * inv_sq + 0.10, 0.30 * inv_sq + 0.065, c_glossy > 0.5), 1.85 * inv_sq + 0.18 + v_boost, c_demod > 0.5);
     let sigma_d = max(0.08 * c_d, 0.06);
     let center_l = log2(luma(center_val) + 0.05);
 
     let kw_glossy = array<f32, 9>(0.0, 0.0, 0.09, 0.22, 0.38, 0.22, 0.09, 0.0, 0.0);
-    let kw_c = select(mix(kw_wide[4], kw_tight[4], t_settle), kw_glossy[4], c_glossy > 0.5);
+    let eff_t = select(t_settle, min(t_settle, 0.35), noisy_dark_v);
+    let kw_c = select(mix(kw_wide[4], kw_tight[4], eff_t), kw_glossy[4], c_glossy > 0.5);
     var sum_c = center_val * kw_c;
     var sum_w = kw_c;
 
-    let fast_5 = spp_f >= 14.0 || c_glossy > 0.5;
+    let fast_5 = (spp_f >= 14.0 && !noisy_dark_v) || c_glossy > 0.5;
     let k_lo = select(0, 2, fast_5);
     let k_hi = select(9, 7, fast_5);
+    let use_w_eff = use_wide || noisy_dark_v;
     for (var k = k_lo; k < k_hi; k = k + 1) {
         if (k == 4) { continue; }
-        let off = select(offs_t[k], offs_w[k], use_wide);
+        let off = select(offs_t[k], offs_w[k], use_w_eff);
         let s_slot = u32(i32(c_slot) + off);
-        let kw = select(mix(kw_wide[k], kw_tight[k], t_settle), kw_glossy[k], c_glossy > 0.5);
+        let kw = select(mix(kw_wide[k], kw_tight[k], eff_t), kw_glossy[k], c_glossy > 0.5);
         let w = kw * edge_weight_sh(c_n, c_a, c_d, c_demod, c_glossy, center_l, center_val, s_slot, sigma_c, sigma_d);
         sum_c += sh_v[s_slot] * w;
         sum_w += w;
