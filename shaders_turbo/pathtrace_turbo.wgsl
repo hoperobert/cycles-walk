@@ -626,7 +626,7 @@ fn eval_procedural_surface(mat: Material, pos: vec3<f32>, ng: vec3<f32>, bounce:
         let local = fract(uv / panel_size) * panel_size;
         let panel_hash = fract(sin(dot(cell, vec2<f32>(127.1, 311.7))) * 43758.5453);
         let batch_tint = mix(0.91, 1.08, panel_hash);
-        let macro_n = fast_fbm2(pos * 0.42 + vec3<f32>(panel_hash * 3.1));
+        let macro_n = fast_fbm2_2d(uv * 0.42 + vec2<f32>(panel_hash * 3.1, panel_hash * 1.7));
         let mottle_s = select(0.28, 0.46, pt == 1u);
         var tone = batch_tint * mix(1.0 - mottle_s, 1.0 + mottle_s * 0.65, macro_n);
         tone *= mix(0.86, 1.0, smoothstep(0.0, 0.50, pos.y));
@@ -667,7 +667,7 @@ fn eval_procedural_surface(mat: Material, pos: vec3<f32>, ng: vec3<f32>, bounce:
         let cell = floor(uv / tile);
         let local = fract(uv / tile) * tile;
         let tile_hash = fract(sin(dot(cell, vec2<f32>(91.7, 269.5))) * 43758.5453);
-        let macro_n = fast_fbm2(pos * 0.52 + vec3<f32>(tile_hash * 2.5));
+        let macro_n = fast_fbm2_2d(uv * 0.52 + vec2<f32>(tile_hash * 2.5, tile_hash * 1.3));
         var tone = mix(0.91, 1.09, tile_hash) * mix(0.78, 1.20, macro_n);
         let seam = smoothstep(0.0, 0.008, min(local.x, tile - local.x)) * smoothstep(0.0, 0.008, min(local.y, tile - local.y));
         tone *= mix(0.45, 1.0, seam);
@@ -2011,7 +2011,7 @@ fn eval_volumetric_inscatter(
     fast_motion: bool,
     seed: ptr<function, u32>,
 ) -> vec3<f32> {
-    if (vol_density <= 0.0004 || t_hit <= 0.25) { return vec3<f32>(0.0); }
+    if (vol_density <= 0.0004 || t_hit <= 0.55) { return vec3<f32>(0.0); }
     let t_seg = min(t_hit, max(wu.fog_domain, 4.0));
     let g = wu.fog_g;
     let albedo = wu.fog_color;
@@ -2061,6 +2061,7 @@ fn eval_volumetric_inscatter(
             if (delta < -1.5 || delta > t_seg + 3.0) { continue; }
             let closest = ro + rd * clamp(delta, 0.0, t_seg);
             let d2 = dot(L.position - closest, L.position - closest);
+            if (d2 > 144.0) { continue; }
             let max_c = max(L.color.x, max(L.color.y, L.color.z));
             let score = (max_c * L.power) / max(d2 + 0.65, 0.65);
             if (score > 1.2) {
@@ -2631,7 +2632,7 @@ fn main(
                     // Warms up in half the frames (min 6 samples) & smoothly anneals 0.90 -> 0.0 across SPP 6..18!
                     let anneal_b1 = clamp(1.0 - max(f32(u.sample_count) - 6.0, 0.0) / 12.0, 0.0, 1.0);
                     let fast_gi = cb_motion || (anneal_b1 > 0.01) || (water_dyn && rain_live);
-                    let p_cache_b1 = select(0.90 * anneal_b1, 0.90, cb_motion || (water_dyn && rain_live));
+                    let p_cache_b1 = select(0.94 * anneal_b1, 0.94, cb_motion || (water_dyn && rain_live));
                     if (fast_gi && !prev_was_specular && hit.t >= 0.60 && rand_f32(&seed) < p_cache_b1) {
                         let cq = cache_lookup_jittered(hit.pos, hit.ng, 6u, &seed);
                         if (cq.found) {
