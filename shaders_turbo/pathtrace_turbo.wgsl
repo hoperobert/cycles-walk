@@ -340,18 +340,18 @@ fn cache_lookup_exact_lvl(pos: vec3<f32>, ng: vec3<f32>, min_samples: u32, level
     return out;
 }
 
-// Dual-Scale Hierarchical Tangent-Jittered Lookup:
-//   1) 25cm fine voxel (razor-sharp contact GI, zero grid seams)
-//   2) Instant fallback to 1.0m coarse macro voxel (warm on FRAME 1 when turning into new rooms!)
-fn cache_lookup_jittered(pos: vec3<f32>, ng: vec3<f32>, min_samples: u32, seed: ptr<function, u32>) -> CacheQuery {
+// Tangent-Plane Jittered Lookup:
+//   - Bounce 1 (allow_coarse = false): strictly 25cm fine voxels -> ZERO blocky 1m shadow/reflection artifacts!
+//   - Bounce 2+ (allow_coarse = true): falls back to 1.0m coarse macro voxel for instant Frame-1 multi-bounce warmup!
+fn cache_lookup_jittered(pos: vec3<f32>, ng: vec3<f32>, min_samples: u32, allow_coarse: bool, seed: ptr<function, u32>) -> CacheQuery {
     let onb = build_onb(ng);
     let jx = (rand_f32(seed) - 0.5) * 0.14;
     let jy = (rand_f32(seed) - 0.5) * 0.14;
     let q = cache_lookup_exact_lvl(pos + onb[0] * jx + onb[1] * jy, ng, min_samples, 0u);
     if (q.found) { return q; }
     let q0 = cache_lookup_exact_lvl(pos, ng, min_samples, 0u);
-    if (q0.found) { return q0; }
-    return cache_lookup_exact_lvl(pos, ng, 4u, 1u);
+    if (q0.found || !allow_coarse) { return q0; }
+    return cache_lookup_exact_lvl(pos, ng, 6u, 1u);
 }
 
 fn cache_deposit_rad_hier(slot: u32, slot_c: u32, rad_in: vec3<f32>) {
@@ -1052,8 +1052,8 @@ fn trace_scene(ro: vec3<f32>, rd: vec3<f32>, max_dist: f32) -> Hit {
     var hit_tri: u32 = 0xFFFFFFFFu;
     var hit_u: f32 = 0.0;
     var hit_v: f32 = 0.0;
-    // Register-Slim Stackless-Near-Child BVH + Division-Free Möller-Trumbore (16-slot stack -> 2x Apple GPU occupancy!)
-    var stack: array<u32, 16>;
+    // Register-Slim Stackless-Near-Child BVH + Division-Free Möller-Trumbore (18-slot safe stack, zero stack_d spill!)
+    var stack: array<u32, 18>;
     var sp: i32 = 0;
     var cur: u32 = 0u;
     loop {
@@ -1100,7 +1100,7 @@ fn trace_scene(ro: vec3<f32>, rd: vec3<f32>, max_dist: f32) -> Hit {
             let far_d = select(dl, dr, go_left);
             if (near_d < hit.t) {
                 cur = near_idx;
-                if (far_d < hit.t && sp < 16) {
+                if (far_d < hit.t && sp < 18) {
                     stack[sp] = far_idx;
                     sp += 1;
                 }
@@ -1159,7 +1159,7 @@ fn trace_occluded(ro: vec3<f32>, rd: vec3<f32>, max_dist: f32) -> bool {
 
     let inv_d = 1.0 / select(rd, vec3<f32>(1e-8), abs(rd) < vec3<f32>(1e-8));
     let neg_ro_inv_d = -ro * inv_d;
-    var stack: array<u32, 16>;
+    var stack: array<u32, 18>;
     var sp: i32 = 0;
     var cur: u32 = 0u;
     loop {
@@ -1205,7 +1205,7 @@ fn trace_occluded(ro: vec3<f32>, rd: vec3<f32>, max_dist: f32) -> bool {
             let far_d = select(dl, dr, go_left);
             if (near_d < max_dist) {
                 cur = near_idx;
-                if (far_d < max_dist && sp < 16) {
+                if (far_d < max_dist && sp < 18) {
                     stack[sp] = far_idx;
                     sp += 1;
                 }
@@ -1689,7 +1689,8 @@ fn eval_single_light(L: Light, mat: Material, surf: SurfaceEval, hit: Hit, wo: v
 fn light_vis_factor(i: u32, tried: u32, seen: u32) -> f32 {
     if (i >= 32u) { return 1.0; }
     let b = 1u << i;
-    return select(1.0, 0.03, (tried & b) != 0u && (seen & b) == 0u);
+    // Soft 0.08 down-weight (NEVER hard-skip -> zero 25cm blocky shadow-boundary artifacts, 100% unbiased!)
+    return select(1.0, 0.08, (tried & b) != 0u && (seen & b) == 0u);
 }
 
 fn record_light_vis(slot: u32, i: u32, c: vec3<f32>) {
@@ -1798,9 +1799,6 @@ fn sample_direct_lighting_turbo(
             vis_seen = atomicLoad(&cache_buf[vis_slot * CACHE_STRIDE + 11u]);
         }
     }
-    // Bitmask of lights already proven occluded from this 25cm voxel (skips VRAM loads on 70-85% of lights in Backrooms/Cyberpunk!)
-    let occl_mask = vis_tried & (~vis_seen);
-    let reprobe_idx = (u.frame_index + u32(i32(floor(hit.pos.x * 17.0))) + u32(i32(floor(hit.pos.z * 31.0)))) & 31u;
 
     // Specular-aware RIS target parameters (wet roads, puddles, marble & chrome lock onto mirror-aligned lights on frame 1!)
     let has_coat = mat.coat_weight > 0.15;
@@ -1818,12 +1816,9 @@ fn sample_direct_lighting_turbo(
         var chosen_w = 0.0;
         var chosen_i = 0xFFFFFFFFu;
         for (var i = 0u; i < u.num_lights; i = i + 1u) {
-            // Fast 1-cycle bitmask cull BEFORE loading lights[i] from VRAM (keeps 1/32 unbiased periodic re-probe!)
-            let is_occl = (i < 32u) && ((occl_mask & (1u << i)) != 0u);
-            if (is_occl && (i & 31u) != reprobe_idx) { continue; }
             let L = lights[i];
             if ((L.group_mask & u.light_mask) == 0u) { continue; }
-            let w_i = estimate_light_weight(L, surf.normal, hit.ng, ro, wo, spec_alpha, spec_gain) * select(1.0, 0.03, is_occl);
+            let w_i = estimate_light_weight(L, surf.normal, hit.ng, ro, wo, spec_alpha, spec_gain) * light_vis_factor(i, vis_tried, vis_seen);
             if (w_i <= 0.0008) { continue; }
             var fold_i = 0xFFFFFFFFu;
             var fold_w = 0.0;
@@ -1892,11 +1887,9 @@ fn sample_direct_lighting_turbo(
     var chosen_w = 0.0;
     var chosen_i = 0xFFFFFFFFu;
     for (var i = 0u; i < u.num_lights; i = i + 1u) {
-        let is_occl = (i < 32u) && ((occl_mask & (1u << i)) != 0u);
-        if (is_occl) { continue; }
         let L = lights[i];
         if ((L.group_mask & u.light_mask) == 0u) { continue; }
-        let w_i = estimate_light_weight(L, surf.normal, hit.ng, ro, wo, spec_alpha, spec_gain * 0.4);
+        let w_i = estimate_light_weight(L, surf.normal, hit.ng, ro, wo, spec_alpha, spec_gain * 0.4) * light_vis_factor(i, vis_tried, vis_seen);
         if (w_i > 0.0004) {
             sum_w += w_i;
             if (rand_f32(seed) * sum_w < w_i) {
@@ -2572,14 +2565,13 @@ fn main(
                 break;
             }
 
-            // World-Space 3D Radiance Cache Query & Recording (BlackSpace Surfel-Style Cache:
-            // accelerates BOTH diffuse bounces AND puddle/mirror bounce-1 wall reflections -> 3x faster wet streets!)
+            // World-Space 3D Radiance Cache Query & Recording (strictly diffuse bounces on bounce 1 -> ZERO blocky reflections!)
             let is_diffuse_surf = mat.metallic < 0.35 && mat.transmission_weight < 0.35 && surf.roughness >= 0.26;
-            let is_cacheable = gi_cache_on && is_diffuse_surf && bounce >= 1u;
+            let is_cacheable = gi_cache_on && is_diffuse_surf && (!prev_was_specular || bounce >= 2u);
             if (is_cacheable) {
                 if (bounce >= 2u && p_cache_anneal > 0.01 && hit.t >= 0.35) {
                     if (p_cache_anneal >= 0.99 || rand_f32(&seed) < p_cache_anneal) {
-                        let cq = cache_lookup_jittered(hit.pos, hit.ng, 8u, &seed);
+                        let cq = cache_lookup_jittered(hit.pos, hit.ng, 8u, true, &seed);
                         if (cq.found) {
                             rad += throughput * cq.rad;
                             if (cache_recording) { cache_rad += cache_tp * cq.rad; }
@@ -2588,13 +2580,12 @@ fn main(
                         }
                     }
                 } else if (bounce == 1u) {
-                    // Flicker-Free Radiance-Cache-First Hybrid (includes puddle reflections of distant diffuse walls >= 1.5m!)
+                    // Flicker-Free Radiance-Cache-First Hybrid (25cm fine voxels only -> zero 1m blocky artifacts!)
                     let anneal_b1 = clamp(1.0 - max(f32(u.sample_count) - 6.0, 0.0) / 12.0, 0.0, 1.0);
                     let fast_gi = cb_motion || (anneal_b1 > 0.01) || (water_dyn && rain_live);
                     let p_cache_b1 = select(0.94 * anneal_b1, 0.94, cb_motion || (water_dyn && rain_live));
-                    let min_t_b1 = select(0.60, 1.50, prev_was_specular);
-                    if (fast_gi && hit.t >= min_t_b1 && rand_f32(&seed) < p_cache_b1) {
-                        let cq = cache_lookup_jittered(hit.pos, hit.ng, select(6u, 8u, prev_was_specular), &seed);
+                    if (fast_gi && !prev_was_specular && hit.t >= 0.60 && rand_f32(&seed) < p_cache_b1) {
+                        let cq = cache_lookup_jittered(hit.pos, hit.ng, 8u, false, &seed);
                         if (cq.found) {
                             rad += throughput * cq.rad;
                             if (guide_recording) { guide_rad += guide_tp * cq.rad; }
