@@ -323,8 +323,10 @@ fn pass_atrous_h(@builtin(global_invocation_id) gid: vec3<u32>) {
     let is_d = (g.w & 1u) != 0u;
     let is_g = (g.w & 4u) != 0u && !is_d;
     let spp_f = max(v4.a, 1.0);
-    // Converged static pixels & pure mirrors/glass bypass cascade 2 untouched (0 blur!)
-    if ((!is_d && !is_g) || spp_f >= select(20.0, 28.0, is_g)) {
+    let max_spp_c2 = select(22.0, 28.0, is_g);
+    let c2_fade = clamp((max_spp_c2 - spp_f) / 10.0, 0.0, 1.0);
+    // Smooth linear fade-out of Cascade 2 across SPP 12..22 (18..28 glossy) -> ZERO binary cutoff pop!
+    if ((!is_d && !is_g) || c2_fade <= 0.001) {
         dst_f16[idx] = pack_hdr(v4.rgb, spp_f);
         return;
     }
@@ -353,7 +355,8 @@ fn pass_atrous_h(@builtin(global_invocation_id) gid: vec3<u32>) {
         sum_c += tap.rgb * w;
         sum_w += w;
     }
-    dst_f16[idx] = pack_hdr(sum_c / max(sum_w, 1e-5), spp_f);
+    let filt_h = sum_c / max(sum_w, 1e-5);
+    dst_f16[idx] = pack_hdr(mix(v4.rgb, filt_h, c2_fade), spp_f);
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -366,8 +369,10 @@ fn pass_atrous_v(@builtin(global_invocation_id) gid: vec3<u32>) {
     let is_g = (g.w & 4u) != 0u && !is_d;
     let c_a = unpack4x8unorm(g.x).rgb;
     let spp_f = max(v4.a, 1.0);
+    let max_spp_c2 = select(22.0, 28.0, is_g);
+    let c2_fade = clamp((max_spp_c2 - spp_f) / 10.0, 0.0, 1.0);
     var out_c = v4.rgb;
-    if ((is_d || is_g) && spp_f < select(20.0, 28.0, is_g)) {
+    if ((is_d || is_g) && c2_fade > 0.001) {
         let nxy = unpack2x16float(g.y);
         let nzd = unpack2x16float(g.z);
         let c_n = vec3<f32>(nxy.x, nxy.y, nzd.x);
@@ -391,7 +396,7 @@ fn pass_atrous_v(@builtin(global_invocation_id) gid: vec3<u32>) {
             sum_c += tap.rgb * w;
             sum_w += w;
         }
-        out_c = sum_c / max(sum_w, 1e-5);
+        out_c = mix(v4.rgb, sum_c / max(sum_w, 1e-5), c2_fade);
     }
     if (is_d) {
         out_c *= safe_albedo(c_a);

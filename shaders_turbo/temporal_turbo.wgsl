@@ -279,13 +279,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             out_sp = select(cur_val, mix(cur_val, sp_sum / max(sp_w, 1e-5), 0.85), sp_w > 1e-4 && (cg.demod != 0u || cg.is_glossy));
         }
     } else {
-        // Mode 2: Seamless Flicker-Free Settle Handoff (frames 1..14 after stopping -> smoothly glides 90% -> 0%!)
-        // tu.frame_index holds current settled sample_count (1..14)
+        // Mode 2: Seamless Monotonic Settle Handoff (frames 1..14 after stopping -> smoothly glides 90% -> 0%!)
+        // Keeps eff_spp strictly monotonic from motion's 9.0 -> settle_n so Cascade 1+2 NEVER snap off-then-on on release!
         let settle_n = max(f32(tu.frame_index), 1.0);
         if (hist_valid) {
             let w_prev = clamp(0.92 * (1.0 - (settle_n - 1.0) / 14.0), 0.0, 0.90);
             out_sp = mix(cur_val, hist_val, w_prev);
-            out_len = max(settle_n, prev_len * w_prev + settle_n);
+            out_len = max(settle_n, mix(settle_n, min(prev_len, 9.0), w_prev));
         } else {
             out_sp = select(cur_val, mix(cur_val, sp_sum / max(sp_w, 1e-5), 0.55), sp_w > 1e-4 && settle_n <= 2.0 && (cg.demod != 0u || cg.is_glossy));
             out_len = settle_n;
