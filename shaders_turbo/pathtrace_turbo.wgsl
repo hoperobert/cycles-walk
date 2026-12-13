@@ -230,6 +230,21 @@ fn qmc_bn(idx: u32, seed_x: u32, seed_y: u32, p: vec2<u32>, off_a: vec2<u32>, of
     return fract(s + vec2<f32>(bn_val(p, off_a), bn_val(p, off_b)) + rot);
 }
 
+// Frame-wide 8-sample Halton (2, 3) sub-pixel camera jitter for coherent moving 8x TAA (zero sawtooth edges!)
+fn halton_jitter_8(fi: u32) -> vec2<f32> {
+    let h = array<vec2<f32>, 8>(
+        vec2<f32>(0.5000, 0.3333),
+        vec2<f32>(0.2500, 0.6667),
+        vec2<f32>(0.7500, 0.1111),
+        vec2<f32>(0.1250, 0.4444),
+        vec2<f32>(0.6250, 0.7778),
+        vec2<f32>(0.3750, 0.2222),
+        vec2<f32>(0.8750, 0.5556),
+        vec2<f32>(0.0625, 0.8889),
+    );
+    return h[fi & 7u];
+}
+
 // ============================================================================
 // Unified World-Space 3D Hash Grid (65536 cells, 40cm, 10 x atomic<u32>/slot):
 //   [0] tag             [1..3] sum_r, sum_g, sum_b (FP 512)   [4] rad_count
@@ -2411,9 +2426,11 @@ fn main(
     let half_skip = parity != (u.frame_index & 1u);
     // Pure warp-coherent 50% checkerboard (NO 1-in-4 sparse holes on foreground roads/floors -> ZERO blocky grid!)
     let cb_skip = half_skip;
+    let mot_jit = halton_jitter_8(u.frame_index);
     if (cb_motion && !in_fovea && !in_disoccl && cb_skip) {
-        let ndc_x = ((f32(gid.x) + 0.5) / f32(u.width)) * 2.0 - 1.0;
-        let ndc_y = 1.0 - ((f32(gid.y) + 0.5) / f32(u.height)) * 2.0;
+        // Share exact frame-wide Halton sub-pixel jitter with active pixels -> straight edges & 8x moving TAA!
+        let ndc_x = ((f32(gid.x) + mot_jit.x) / f32(u.width)) * 2.0 - 1.0;
+        let ndc_y = 1.0 - ((f32(gid.y) + mot_jit.y) / f32(u.height)) * 2.0;
         let ro = u.cam_pos;
         let rd = normalize(u.cam_fwd + u.cam_right * (ndc_x * u.sensor_half_w) + u.cam_up * (ndc_y * u.sensor_half_h));
         let hit = trace_scene(ro, rd, 1e20);
@@ -2477,7 +2494,12 @@ fn main(
         let tf = f32(u.frame_index % 4096u);
         let qrot = select(vec2<f32>(0.0), fract(vec2<f32>(tf * 0.7548776662, tf * 0.5698402910)), cb_motion);
         let pxy = gid.xy;
-        let qmc_aa = qmc_bn(qmc_idx, 0x8A3C1E5Bu, 0x1F2D7C49u, pxy, vec2<u32>(0u, 0u), vec2<u32>(37u, 11u), qrot);
+        var qmc_aa: vec2<f32>;
+        if (cb_motion) {
+            qmc_aa = mot_jit;
+        } else {
+            qmc_aa = qmc_bn(qmc_idx, 0x8A3C1E5Bu, 0x1F2D7C49u, pxy, vec2<u32>(0u, 0u), vec2<u32>(37u, 11u), qrot);
+        }
         let ndc_x = ((f32(gid.x) + qmc_aa.x) / f32(u.width)) * 2.0 - 1.0;
         let ndc_y = 1.0 - ((f32(gid.y) + qmc_aa.y) / f32(u.height)) * 2.0;
 
@@ -2788,9 +2810,12 @@ fn main(
                                 let px_wl = f32(px_h1 >> 8u) * (1.0 / 16777216.0);
                                 hero_wl = fract(px_wl + f32(u.frame_index + s) * 0.61803398875);
                                 wavelength_locked = true;
-                                bsdf_w *= spectral_rgb_weight(hero_wl);
+                                // During 1-SPP motion, tame single-wavelength RGB confetti while preserving physical refraction!
+                                let sp_w = spectral_rgb_weight(hero_wl);
+                                bsdf_w *= select(sp_w, mix(vec3<f32>(1.0), sp_w, 0.25), cb_motion);
                             }
-                            eta_mat = cauchy_dispersed_ior(eta_mat, inv_abbe, hero_wl);
+                            let eff_abbe = select(inv_abbe, inv_abbe * 0.25, cb_motion);
+                            eta_mat = cauchy_dispersed_ior(eta_mat, eff_abbe, hero_wl);
                         }
                         let eta_rel = select(eta_mat, 1.0 / eta_mat, hit.front_face);
                         var h_loc = vec3<f32>(0.0, 0.0, 1.0);
