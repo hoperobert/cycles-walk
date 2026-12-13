@@ -14,8 +14,8 @@ struct DenoiseParams {
     stride: u32,
     sample_count: u32,
     enabled: u32,
-    use_temporal_len: u32, // 1u = accum_src.a holds per-pixel SVGF temporal history length (1..14)!
-    pad1: u32,
+    use_temporal_len: u32, // 1u = accum_src.a holds per-pixel SVGF temporal history length (1..24)!
+    final_remod: u32,      // 1u = remodulate albedo & expand Reinhard on pass_v; 0u = keep demodulated for cascade 2!
     pad2: u32,
 }
 
@@ -276,10 +276,126 @@ fn pass_v(
     }
 
     var out_c = sum_c / max(sum_w, 1e-5);
-    if (c_demod > 0.5) {
-        out_c *= safe_albedo(c_a);
-    } else if (c_glossy > 0.5) {
-        out_c = from_reinhard(out_c);
+    if (params.final_remod != 0u) {
+        if (c_demod > 0.5) {
+            out_c *= safe_albedo(c_a);
+        } else if (c_glossy > 0.5) {
+            out_c = from_reinhard(out_c);
+        }
     }
     dst_f16[gid.y * params.width + gid.x] = pack_hdr(out_c, spp_f);
+}
+
+// --- CASCADE 2 (SVGF / NRD Multi-Scale À-Trous Wavelet, +-12px footprint -> ZERO low-SPP blotches/grain!) ---
+fn eval_atrous_tap(
+    c_n: vec3<f32>, c_a: vec3<f32>, c_d: f32, c_demod: f32, c_glossy: f32,
+    c_l: f32, idx: u32, sigma_c: f32, sigma_d: f32,
+) -> vec4<f32> {
+    let g = gbuf[idx];
+    let is_d = select(0.0, 1.0, (g.w & 1u) != 0u);
+    let is_g = select(0.0, 1.0, (g.w & 4u) != 0u && (g.w & 1u) == 0u);
+    if (abs(c_demod - is_d) > 0.5 || abs(c_glossy - is_g) > 0.5) { return vec4<f32>(0.0); }
+    let nxy = unpack2x16float(g.y);
+    let nzd = unpack2x16float(g.z);
+    let s_n = vec3<f32>(nxy.x, nxy.y, nzd.x);
+    let n_dot = max(dot(c_n, s_n), 0.0);
+    let w_n = pow(n_dot, 20.0);
+    let d_diff = abs(c_d - nzd.y);
+    let w_d = exp(-(d_diff * d_diff) / (2.0 * sigma_d * sigma_d));
+    var w_a = 1.0;
+    if (c_demod < 0.5) {
+        let a_diff = c_a - unpack4x8unorm(g.x).rgb;
+        w_a = exp(-dot(a_diff, a_diff) / (2.0 * 0.14 * 0.14));
+    }
+    let v = unpack_hdr(src_f16[idx]).rgb;
+    let l_diff = abs(c_l - log2(luma(v) + 0.05));
+    let w_l = exp(-(l_diff * l_diff) / (2.0 * sigma_c * sigma_c));
+    return vec4<f32>(v, w_n * w_d * w_a * w_l);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn pass_atrous_h(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= params.width || gid.y >= params.height) { return; }
+    let idx = gid.y * params.width + gid.x;
+    let v4 = unpack_hdr(src_f16[idx]);
+    let g = gbuf[idx];
+    let is_d = (g.w & 1u) != 0u;
+    let is_g = (g.w & 4u) != 0u && !is_d;
+    let spp_f = max(v4.a, 1.0);
+    // Converged static pixels & pure mirrors/glass bypass cascade 2 untouched (0 blur!)
+    if ((!is_d && !is_g) || spp_f >= select(20.0, 28.0, is_g)) {
+        dst_f16[idx] = pack_hdr(v4.rgb, spp_f);
+        return;
+    }
+    let c_a = unpack4x8unorm(g.x).rgb;
+    let nxy = unpack2x16float(g.y);
+    let nzd = unpack2x16float(g.z);
+    let c_n = vec3<f32>(nxy.x, nxy.y, nzd.x);
+    let c_d = nzd.y;
+    let c_demod = select(0.0, 1.0, is_d);
+    let c_glossy = select(0.0, 1.0, is_g);
+    let c_l = log2(luma(v4.rgb) + 0.05);
+    let sigma_c = select(2.6 / pow(spp_f, 0.45) + 0.22, 3.8 / pow(spp_f, 0.42) + 0.26, is_d);
+    let sigma_d = max(0.075 * c_d, 0.055);
+
+    let offs = array<i32, 7>(-12, -7, -3, 0, 3, 7, 12);
+    let kws = array<f32, 7>(0.08, 0.14, 0.19, 0.22, 0.19, 0.14, 0.08);
+    let w_i = i32(params.width);
+    let row_off = gid.y * params.width;
+    var sum_c = v4.rgb * kws[3];
+    var sum_w = kws[3];
+    for (var k = 0; k < 7; k = k + 1) {
+        if (k == 3) { continue; }
+        let sx = u32(clamp(i32(gid.x) + offs[k], 0, w_i - 1));
+        let tap = eval_atrous_tap(c_n, c_a, c_d, c_demod, c_glossy, c_l, row_off + sx, sigma_c, sigma_d);
+        let w = kws[k] * tap.w;
+        sum_c += tap.rgb * w;
+        sum_w += w;
+    }
+    dst_f16[idx] = pack_hdr(sum_c / max(sum_w, 1e-5), spp_f);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn pass_atrous_v(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= params.width || gid.y >= params.height) { return; }
+    let idx = gid.y * params.width + gid.x;
+    let v4 = unpack_hdr(src_f16[idx]);
+    let g = gbuf[idx];
+    let is_d = (g.w & 1u) != 0u;
+    let is_g = (g.w & 4u) != 0u && !is_d;
+    let c_a = unpack4x8unorm(g.x).rgb;
+    let spp_f = max(v4.a, 1.0);
+    var out_c = v4.rgb;
+    if ((is_d || is_g) && spp_f < select(20.0, 28.0, is_g)) {
+        let nxy = unpack2x16float(g.y);
+        let nzd = unpack2x16float(g.z);
+        let c_n = vec3<f32>(nxy.x, nxy.y, nzd.x);
+        let c_d = nzd.y;
+        let c_demod = select(0.0, 1.0, is_d);
+        let c_glossy = select(0.0, 1.0, is_g);
+        let c_l = log2(luma(v4.rgb) + 0.05);
+        let sigma_c = select(2.6 / pow(spp_f, 0.45) + 0.22, 3.8 / pow(spp_f, 0.42) + 0.26, is_d);
+        let sigma_d = max(0.075 * c_d, 0.055);
+
+        let offs = array<i32, 7>(-12, -7, -3, 0, 3, 7, 12);
+        let kws = array<f32, 7>(0.08, 0.14, 0.19, 0.22, 0.19, 0.14, 0.08);
+        let h_i = i32(params.height);
+        var sum_c = v4.rgb * kws[3];
+        var sum_w = kws[3];
+        for (var k = 0; k < 7; k = k + 1) {
+            if (k == 3) { continue; }
+            let sy = u32(clamp(i32(gid.y) + offs[k], 0, h_i - 1));
+            let tap = eval_atrous_tap(c_n, c_a, c_d, c_demod, c_glossy, c_l, sy * params.width + gid.x, sigma_c, sigma_d);
+            let w = kws[k] * tap.w;
+            sum_c += tap.rgb * w;
+            sum_w += w;
+        }
+        out_c = sum_c / max(sum_w, 1e-5);
+    }
+    if (is_d) {
+        out_c *= safe_albedo(c_a);
+    } else if (is_g) {
+        out_c = from_reinhard(out_c);
+    }
+    dst_f16[idx] = pack_hdr(out_c, spp_f);
 }

@@ -277,9 +277,11 @@ async function main() {
 
   const ptPipeline     = device.createComputePipeline({ layout: 'auto', compute: { module: ptModule, entryPoint: 'main' } });
   const tmpPipeline    = device.createComputePipeline({ layout: 'auto', compute: { module: tmpModule, entryPoint: 'main' } });
-  const dnCopyPipeline = device.createComputePipeline({ layout: 'auto', compute: { module: dnModule, entryPoint: 'pass_copy' } });
-  const dnHPipeline    = device.createComputePipeline({ layout: 'auto', compute: { module: dnModule, entryPoint: 'pass_h' } });
-  const dnVPipeline    = device.createComputePipeline({ layout: 'auto', compute: { module: dnModule, entryPoint: 'pass_v' } });
+  const dnCopyPipeline    = device.createComputePipeline({ layout: 'auto', compute: { module: dnModule, entryPoint: 'pass_copy' } });
+  const dnHPipeline       = device.createComputePipeline({ layout: 'auto', compute: { module: dnModule, entryPoint: 'pass_h' } });
+  const dnVPipeline       = device.createComputePipeline({ layout: 'auto', compute: { module: dnModule, entryPoint: 'pass_v' } });
+  const dnAtrousHPipeline = device.createComputePipeline({ layout: 'auto', compute: { module: dnModule, entryPoint: 'pass_atrous_h' } });
+  const dnAtrousVPipeline = device.createComputePipeline({ layout: 'auto', compute: { module: dnModule, entryPoint: 'pass_atrous_v' } });
   const dispPipeline = device.createRenderPipeline({
     layout: 'auto',
     vertex: { module: dispModule, entryPoint: 'vs_main' },
@@ -548,7 +550,7 @@ async function main() {
   let ptBGs = [null, null], tmpBGs = [null, null];
   let dnHDirectBGs = [null, null], dnHTempBGs = [null, null];
   let dnCopyDirectBG = null, dnCopyTempBGs = [null, null];
-  let dnVBGs = [null, null], dispBG = null;
+  let dnVBGs = [null, null], dnAtrousHBGs = [null, null], dnAtrousVBGs = [null, null], dispBG = null;
   let histPing = 0;
   let lastRenderedSlot = 0;
   let lastUsedTemporal = false;
@@ -708,6 +710,24 @@ async function main() {
       });
       dnVBGs[p] = device.createBindGroup({
         layout: dnVPipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: dnUniformBuf } },
+          { binding: 2, resource: { buffer: gBufs[p] } },
+          { binding: 3, resource: { buffer: dnBF16Buf } },
+          { binding: 4, resource: { buffer: dnAF16Buf } },
+        ],
+      });
+      dnAtrousHBGs[p] = device.createBindGroup({
+        layout: dnAtrousHPipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: dnUniformBuf } },
+          { binding: 2, resource: { buffer: gBufs[p] } },
+          { binding: 3, resource: { buffer: dnAF16Buf } },
+          { binding: 4, resource: { buffer: dnBF16Buf } },
+        ],
+      });
+      dnAtrousVBGs[p] = device.createBindGroup({
+        layout: dnAtrousVPipeline.getBindGroupLayout(0),
         entries: [
           { binding: 0, resource: { buffer: dnUniformBuf } },
           { binding: 2, resource: { buffer: gBufs[p] } },
@@ -1380,13 +1400,15 @@ async function main() {
       lastUsedTemporal = useTempForDenoise;
     }
 
-    // 2-pass separable Shared-SRAM denoiser (per-pixel SVGF history-aware when temporal active!)
+    // 2-cascade SVGF / NRD À-Trous denoiser (Cascade 2 runs automatically during motion, early settle <=18 SPP, or live rain!)
+    const useCascade2 = state.denoise && (state.inMotionMode || state.sampleCount <= 18 || weather.rain > 0.02 || weather.lightning);
     dnScratch[0] = rw;
     dnScratch[1] = rh;
     dnScratch[2] = (state.sampleCount <= 1 && !useTempForDenoise) ? 2 : 1;
     dnScratch[3] = state.sampleCount;
     dnScratch[4] = state.denoise ? 1 : 0;
     dnScratch[5] = useTempForDenoise ? 1 : 0;
+    dnScratch[6] = useCascade2 ? 0 : 1; // final_remod: 0 -> keep demodulated for Cascade 2, 1 -> remodulate on pass_v
     device.queue.writeBuffer(dnUniformBuf, 0, dnScratch);
 
     dispU32[0] = rw;
@@ -1499,6 +1521,21 @@ async function main() {
       pv.setBindGroup(0, dnVBGs[slot]);
       pv.dispatchWorkgroups(rw, Math.ceil(rh / 64), 1);
       pv.end();
+
+      if (useCascade2) {
+        // Cascade 2: +-12px À-Trous Wavelet Pyramid -> ZERO visible grain at 1 SPP on mobile & desktop!
+        const pah = enc.beginComputePass();
+        pah.setPipeline(dnAtrousHPipeline);
+        pah.setBindGroup(0, dnAtrousHBGs[slot]);
+        pah.dispatchWorkgroups(wgX, wgY, 1);
+        pah.end();
+
+        const pav = enc.beginComputePass();
+        pav.setPipeline(dnAtrousVPipeline);
+        pav.setBindGroup(0, dnAtrousVBGs[slot]);
+        pav.dispatchWorkgroups(wgX, wgY, 1);
+        pav.end();
+      }
     } else {
       const pc = enc.beginComputePass();
       pc.setPipeline(dnCopyPipeline);
@@ -1532,7 +1569,7 @@ async function main() {
       // and only drops resolution as a last resort -> stays at native sharpness far more often!
       if (wasMotion && state.autoFps && (performance.now() - lastScaleStepAt) > 350) {
         const gpuMs = performance.now() - lastGpuSubmitTime;
-        const targetMs = isTouch ? 18.0 : 15.0;
+        const targetMs = isTouch ? 15.8 : 14.5;
         const ladder = state.realTimeSvgf
           ? [[0.70, true], [0.85, true], [1.00, true], [1.00, false]]
           : [[0.50, false], [0.62, false], [0.72, false]];

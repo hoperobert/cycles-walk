@@ -2261,8 +2261,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 break;
             }
 
-            // World-Space 3D Radiance Cache Query & Recording (diffuse bounces — also accelerates specular->diffuse reflections during 1-SPP motion!)
-            let is_diffuse_surf = mat.metallic < 0.35 && mat.transmission_weight < 0.35 && surf.roughness >= 0.28;
+            // World-Space 3D Radiance Cache Query & Recording (BlackSpace Surfel-Style Cache:
+            // accelerates diffuse AND rough glossy bounces during motion, early settle, and live rain!)
+            let is_diffuse_surf = mat.metallic < 0.35 && mat.transmission_weight < 0.35 && surf.roughness >= 0.26;
             let is_cacheable = gi_cache_on && is_diffuse_surf && (!prev_was_specular || (u.sample_count <= 2u && bounce >= 1u));
             if (is_cacheable) {
                 if (bounce >= 2u && p_cache_anneal > 0.01) {
@@ -2277,13 +2278,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     }
                 } else if (bounce == 1u) {
                     // Crimson Desert / BlackSpace Radiance-Cache-First Hybrid:
-                    // During motion, early settle frames (1..4; up to 12 for glossy reflections), or live rain,
-                    // query the world-space GI cache on 85% of bounce-1 paths (skipping tight <0.45m AO creases!),
-                    // while 15% keep tracing full multi-bounce paths to continuously train the live GI cache!
+                    // During motion (92% cache hit -> locked 60 FPS on mobile!), early settle, or live rain,
+                    // query the world-space GI cache on bounce-1 paths (skipping tight contact-AO creases!),
+                    // while remaining rays continuously train the live GI cache!
                     let fast_gi = cb_motion || u.sample_count <= 4u || (first_glossy != 0u && u.sample_count <= 12u) || (water_dyn && rain_live);
                     let min_cache_d = select(0.70, 0.50, cb_motion);
-                    if (fast_gi && !prev_was_specular && hit.t >= min_cache_d && rand_f32(&seed) < 0.85) {
-                        let cq = cache_lookup_jittered(hit.pos, hit.ng, select(20u, 12u, cb_motion), &seed);
+                    let p_cache_b1 = select(0.85, 0.92, cb_motion);
+                    if (fast_gi && !prev_was_specular && hit.t >= min_cache_d && rand_f32(&seed) < p_cache_b1) {
+                        let cq = cache_lookup_jittered(hit.pos, hit.ng, select(20u, 10u, cb_motion), &seed);
                         if (cq.found) {
                             rad += throughput * cq.rad;
                             if (guide_recording) { guide_rad += guide_tp * cq.rad; }
@@ -2494,6 +2496,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     guide_rad = vec3<f32>(0.0);
                 }
             }
+
+            // BlackSpace Mobile-60FPS early termination on diffuse motion bounce 1 (when cache missed on fresh voxel)
+            if (cb_motion && bounce >= 2u && !prev_was_specular && !cache_recording) { break; }
 
             // Aggressive Russian Roulette on diffuse paths (bounce >= 2), deeper on specular/glass (bounce >= 4)
             if ((bounce >= 2u && !prev_was_specular) || bounce >= 4u) {

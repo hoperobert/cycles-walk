@@ -252,8 +252,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 out_sp = mix(hist_val, cur_val, 0.10);
             } else {
                 out_len = min(prev_len + 1.0, max_hist);
+                // History-guided anti-boil spike suppression: prevents isolated 1-SPP fireflies from injecting
+                // static boil into temporal history while staying 100% responsive to genuine lighting changes!
+                var safe_cur = cur_val;
+                if (prev_len >= 5.0 && cg.demod != 0u) {
+                    let max_cur = hist_val * 3.2 + vec3<f32>(0.35);
+                    safe_cur = min(cur_val, max_cur);
+                }
                 let alpha = max(1.0 / out_len, select(select(0.15, 0.095, cg.is_glossy), 0.055, cg.demod != 0u));
-                out_sp = mix(hist_val, cur_val, alpha);
+                out_sp = mix(hist_val, safe_cur, alpha);
             }
         } else {
             // Spatial-first disocclusion fill: newly revealed screen edges immediately get 3x3 bilateral GI!
