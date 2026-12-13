@@ -47,6 +47,14 @@ export const TURBO_EXTRA_LEVELS = [
     focals: [20, 24, 22, 22],
     sunEl: 28, sunAz: 252, sunStrength: 9.5, skyStrength: 1.25, volDensity: 0.014,
   },
+  {
+    id: 10,
+    name: 'NEON RAIN ALLEY',
+    toast: 'World 11 · Cyberpunk Neon Street (Night Rain, Mirror Puddles, Volumetric Neon & Skybridge)',
+    views: ['F1 · Neon Boulevard', 'F2 · Puddle Reflections', 'F3 · Under Skybridge', 'F4 · Skybridge Overlook'],
+    focals: [20, 22, 22, 20],
+    sunEl: 14, sunAz: 205, sunStrength: 0.30, skyStrength: 0.14, volDensity: 0.020,
+  },
 ];
 
 // ============================================================================
@@ -1426,6 +1434,324 @@ function buildSunkenCathedral() {
 }
 
 // ============================================================================
+// WORLD 11 (levelId = 10): NEON RAIN ALLEY — Cyberpunk Night Street
+//   Rain-slicked mirror asphalt puddles, live flooded street puddle pool,
+//   towering 18m brutalist megablocks, overhead monorail skybridge,
+//   magenta/cyan/amber/lime/violet neon signs, iridescent glass kiosks,
+//   Cauchy crystal hologram prism & dense volumetric night-rain mist!
+// ============================================================================
+function buildCyberpunkStreet() {
+  const mb = new MeshBuilder();
+
+  const mats = [
+    // 0: Rain-Slicked Cyberpunk Asphalt Roadway (pt=18: yellow lines, crosswalk, mirror puddles + subtle thin-film oil sheen!)
+    makeMat({ base_color: [0.048, 0.052, 0.060], roughness: 0.24, coat_weight: 0.65, coat_roughness: 0.025, coat_ior: 1.333, thin_film_thickness: 440.0, thin_film_ior: 1.46, proc_type: 18 }),
+    // 1: Wet Concrete Sidewalk & Curbs (pt=16: wet dark basalt/concrete paving with puddles!)
+    makeMat({ base_color: [0.11, 0.115, 0.128], roughness: 0.34, coat_weight: 0.40, coat_roughness: 0.05, coat_ior: 1.333, proc_type: 16 }),
+    // 2: Towering Megablock Gritty Concrete Facade (pt=19: ribbed panels + rain runoff!)
+    makeMat({ base_color: [0.095, 0.102, 0.118], roughness: 0.58, proc_type: 19 }),
+    // 3: Dark Painted Structural Steel / Girders / Window Frames
+    makeMat({ base_color: [0.06, 0.068, 0.082], roughness: 0.34, metallic: 0.82, proc_type: 5 }),
+    // 4: Brushed Chrome Bollards / Streetlamp Poles / Pipes
+    makeMat({ base_color: [0.84, 0.87, 0.92], roughness: 0.10, metallic: 1.0, proc_type: 5 }),
+    // 5: Storefront Glass (Iridescent Thin-Film Cyberpunk Glass)
+    makeMat({ base_color: [0.86, 0.94, 1.0], roughness: 0.03, ior: 1.52, transmission_weight: 0.86, thin_film_thickness: 390.0, thin_film_ior: 1.44 }),
+    // 6: Live Flooded Street Puddle Water (pt=10: real-time GPU wave solver + mirror reflections!)
+    makeMat({ base_color: [0.16, 0.24, 0.30], roughness: 0.012, ior: 1.333, transmission_weight: 0.92, proc_type: 10 }),
+    // 7: NEON MAGENTA (AgX-calibrated vivid hot pink — rich saturated core instead of clipped white!)
+    makeMat({ base_color: [1.0, 0.10, 0.56], roughness: 0.18, emission_color: [1.0, 0.06, 0.52], emission_strength: 12.5 }),
+    // 8: NEON ELECTRIC CYAN
+    makeMat({ base_color: [0.08, 0.92, 1.0], roughness: 0.18, emission_color: [0.04, 0.88, 1.0], emission_strength: 11.5 }),
+    // 9: NEON WARM AMBER / SODIUM
+    makeMat({ base_color: [1.0, 0.54, 0.14], roughness: 0.22, emission_color: [1.0, 0.40, 0.06], emission_strength: 11.0 }),
+    // 10: NEON ACID LIME / EMERALD
+    makeMat({ base_color: [0.16, 1.0, 0.44], roughness: 0.18, emission_color: [0.10, 0.96, 0.38], emission_strength: 11.0 }),
+    // 11: NEON DEEP VIOLET / INDIGO
+    makeMat({ base_color: [0.54, 0.18, 1.0], roughness: 0.18, emission_color: [0.48, 0.10, 1.0], emission_strength: 12.0 }),
+    // 12: Warm Lit Apartment Window (soft amber curtain glow)
+    makeMat({ base_color: [0.95, 0.65, 0.30], roughness: 0.25, emission_color: [0.95, 0.56, 0.18], emission_strength: 2.2 }),
+    // 13: Cool Cyan Lit Apartment / Shop Monitor Glow
+    makeMat({ base_color: [0.22, 0.72, 0.95], roughness: 0.25, emission_color: [0.12, 0.62, 0.92], emission_strength: 2.0 }),
+    // 14: Dark Reflective Smoked Window Glass (unlit megablock windows)
+    makeMat({ base_color: [0.03, 0.04, 0.06], roughness: 0.04, ior: 1.56, coat_weight: 0.9, coat_roughness: 0.02 }),
+    // 15: Cauchy Dispersive Crystal Hologram Prism (street showcase display)
+    makeMat({ base_color: [0.98, 0.99, 1.0], roughness: 0.008, ior: 1.76, transmission_weight: 0.98, dispersion_scale: 1.0, abbe_number: 16.0 }),
+    // 16: Brushed Copper / Cyber Accent Trim
+    makeMat({ base_color: [0.85, 0.48, 0.28], roughness: 0.18, metallic: 1.0, proc_type: 5 }),
+  ];
+
+  // --- 1. Seamless Rain-Slicked Street Roadway, Sidewalks & Curbs (Live GPU Ripples Inside Organic Puddles!) ---
+  // Main wet asphalt street (x in [-4.5, 4.5], z in [-16, 22]) — coupled seamlessly to 256x256 GPU wave solver (ZERO seam!)
+  mb.addBox([-4.5, -0.30, -16.0], [4.5, 0.0, 22.0], 0, false);
+  // Elevated wet concrete sidewalks (y = 0.16) on left (-7.6..-4.4) and right (4.4..7.6)
+  mb.addBox([-7.8, -0.30, -16.0], [-4.35, 0.16, 22.0], 1, false);
+  mb.addBox([4.35, -0.30, -16.0], [7.8, 0.16, 22.0], 1, false);
+  // Metallic curb strips
+  mb.addBox([-4.40, 0.12, -16.0], [-4.32, 0.175, 22.0], 3, false);
+  mb.addBox([4.32, 0.12, -16.0], [4.40, 0.175, 22.0], 3, false);
+
+  // --- 2. Towering Megablock Facades (Left x=-7.4, Right x=+7.4, rising 18.5m!) ---
+  // Left megablock wall + recessed shopfront bays + upper apartments
+  mb.addBox([-9.2, 0.0, -16.5], [-7.2, 18.5, 22.5], 2, true);
+  // Right megablock wall
+  mb.addBox([7.2, 0.0, -16.5], [9.2, 18.5, 22.5], 2, true);
+  // Distant canyon end-cap megatower (z = 21.5..24.0) with giant neon arch & vertical spire
+  mb.addBox([-9.2, 0.0, 21.6], [9.2, 22.0, 24.0], 2, true);
+  // Rear canyon backdrop wall (behind spawn at z = -16.5)
+  mb.addBox([-9.2, 0.0, -18.0], [9.2, 18.0, -16.2], 2, true);
+
+  // Architectural buttress ribs, projecting balconies, AC units & lit/unlit apartment windows along both sides!
+  for (let i = 0; i < 8; i++) {
+    const z0 = -13.5 + i * 4.4;
+    const zc = z0 + 2.0;
+    // Vertical brutalist concrete pilasters separating bays
+    mb.addBox([-7.2, 0.16, z0 - 0.35], [-6.65, 18.0, z0 + 0.35], 2, true);
+    mb.addBox([6.65, 0.16, z0 - 0.35], [7.2, 18.0, z0 + 0.35], 2, true);
+
+    // Street-level storefront canopy awnings (y = 3.25) with underside neon strips!
+    const leftAwningMat = (i % 2 === 0) ? 8 : 7;
+    const rightAwningMat = (i % 2 === 0) ? 9 : 8;
+    mb.addBox([-7.2, 3.18, z0 + 0.35], [-5.55, 3.42, z0 + 4.05], 3, false);
+    mb.addBox([-5.65, 3.14, z0 + 0.55], [-5.53, 3.22, z0 + 3.85], leftAwningMat, false);
+    mb.addBox([5.55, 3.18, z0 + 0.35], [7.2, 3.42, z0 + 4.05], 3, false);
+    mb.addBox([5.53, 3.14, z0 + 0.55], [5.65, 3.22, z0 + 3.85], rightAwningMat, false);
+
+    // Recessed dark-glass storefronts with steel mullions & subtle moody interior counter/shelf strips (no flat white boxes!)
+    mb.addBox([-7.22, 0.35, z0 + 0.55], [-7.05, 3.05, z0 + 3.85], 14, false);
+    mb.addBox([7.05, 0.35, z0 + 0.55], [7.22, 3.05, z0 + 3.85], 14, false);
+    // Steel window mullions dividing each storefront bay into 3 crisp panes
+    for (const mz of [z0 + 1.65, z0 + 2.75]) {
+      mb.addBox([-7.10, 0.35, mz - 0.04], [-6.98, 3.08, mz + 0.04], 3, false);
+      mb.addBox([6.98, 0.35, mz - 0.04], [7.10, 3.08, mz + 0.04], 3, false);
+    }
+    mb.addBox([-7.10, 1.10, z0 + 0.55], [-6.98, 1.18, z0 + 3.85], 3, false);
+    mb.addBox([6.98, 1.10, z0 + 0.55], [7.10, 1.18, z0 + 3.85], 3, false);
+    // Sleek slim glowing neon display strips tucked cleanly inside dark glass mullions
+    if (i === 1 || i === 3 || i === 5) {
+      mb.addBox([-7.04, 1.78, z0 + 0.85], [-7.01, 1.92, z0 + 3.55], i === 3 ? 13 : 12, false);
+    }
+    if (i === 2 || i === 4 || i === 6) {
+      mb.addBox([7.01, 1.78, z0 + 0.85], [7.04, 1.92, z0 + 3.55], i === 4 ? 12 : 13, false);
+    }
+
+    // Upper megablock stories (floors 2, 3, 4, 5): horizontal ledge + windows + AC units
+    for (let fl = 0; fl < 4; fl++) {
+      const fy = 4.5 + fl * 3.1;
+      mb.addBox([-7.2, fy - 0.14, z0 + 0.35], [-6.55, fy + 0.08, z0 + 4.05], 3, false);
+      mb.addBox([6.55, fy - 0.14, z0 + 0.35], [7.2, fy + 0.08, z0 + 4.05], 3, false);
+      // Deterministically mix dark reflective windows with occasional warm amber / cyan lit apartments
+      const hL = (i * 7 + fl * 13) % 11;
+      const hR = (i * 11 + fl * 5 + 3) % 11;
+      const wMatL = hL === 1 || hL === 6 ? 12 : (hL === 4 ? 13 : 14);
+      const wMatR = hR === 2 || hR === 7 ? 12 : (hR === 5 ? 13 : 14);
+      mb.addBox([-7.22, fy + 0.25, z0 + 0.65], [-7.08, fy + 2.25, z0 + 3.75], wMatL, false);
+      mb.addBox([7.08, fy + 0.25, z0 + 0.65], [7.22, fy + 2.25, z0 + 3.75], wMatR, false);
+      // Industrial AC condenser boxes tucked beside pilasters
+      if ((i + fl) % 3 === 0) {
+        mb.addBox([-7.2, fy + 0.10, zc + 0.9], [-6.62, fy + 0.72, zc + 1.6], 3, false);
+      }
+      if ((i + fl) % 3 === 1) {
+        mb.addBox([6.62, fy + 0.10, zc - 1.5], [7.2, fy + 0.72, zc - 0.8], 3, false);
+      }
+    }
+  }
+
+  // --- 3. Overhead Monorail / Concrete Skybridge Viaduct (z = 5.2..9.4, y = 5.2..7.6) ---
+  // Heavy wet-concrete support piers on left & right sidewalks
+  mb.addBox([-5.35, 0.16, 5.4], [-4.55, 5.3, 6.2], 2, true);
+  mb.addBox([-5.35, 0.16, 8.4], [-4.55, 5.3, 9.2], 2, true);
+  mb.addBox([4.55, 0.16, 5.4], [5.35, 5.3, 6.2], 2, true);
+  mb.addBox([4.55, 0.16, 8.4], [5.35, 5.3, 9.2], 2, true);
+  // Main spanning viaduct deck & dark steel side girders
+  mb.addBox([-7.4, 5.20, 5.2], [7.4, 5.85, 9.4], 2, false);
+  mb.addBox([-7.4, 5.85, 5.15], [7.4, 7.15, 5.45], 3, false);
+  mb.addBox([-7.4, 5.85, 9.15], [7.4, 7.15, 9.45], 3, false);
+  // Glowing electric-violet & cyan horizontal neon accent rails along the viaduct face!
+  mb.addBox([-6.4, 6.22, 5.06], [6.4, 6.38, 5.16], 11, false);
+  mb.addBox([-5.2, 5.35, 5.10], [5.2, 5.46, 5.19], 8, false);
+  mb.addBox([-6.4, 6.22, 9.44], [6.4, 6.38, 9.54], 7, false);
+  // Underside sodium/cyan floodlight panels recessed into viaduct ceiling
+  mb.addBox([-2.2, 5.14, 6.4], [-0.8, 5.21, 8.2], 8, false);
+  mb.addBox([0.8, 5.14, 6.4], [2.2, 5.21, 8.2], 7, false);
+
+  // --- 4. Towering Vertical & Cantilevered Cyberpunk Neon Signs (Varied Authentic Cyber Motifs!) ---
+  const addVerticalNeonSign = (side, zPos, yBot, yTop, reach, neonMat, trimMat, style = 0) => {
+    const xWall = side < 0 ? -7.2 : 7.2;
+    const xOut = side < 0 ? -7.2 + reach : 7.2 - reach;
+    const xMin = Math.min(xWall, xOut), xMax = Math.max(xWall, xOut);
+    mb.addBox([xMin, yBot + 0.4, zPos - 0.08], [xMax, yBot + 0.56, zPos + 0.08], 3, false);
+    mb.addBox([xMin, yTop - 0.56, zPos - 0.08], [xMax, yTop - 0.4, zPos + 0.08], 3, false);
+    const sx0 = side < 0 ? xOut - 1.18 : xOut;
+    const sx1 = side < 0 ? xOut : xOut + 1.18;
+    const scx = 0.5 * (sx0 + sx1);
+    mb.addBox([sx0, yBot, zPos - 0.14], [sx1, yTop, zPos + 0.14], 3, false);
+    // Crisp glowing border rails
+    mb.addBox([sx0 + 0.05, yBot + 0.07, zPos - 0.18], [sx1 - 0.05, yBot + 0.15, zPos + 0.18], neonMat, false);
+    mb.addBox([sx0 + 0.05, yTop - 0.15, zPos - 0.18], [sx1 - 0.05, yTop - 0.07, zPos + 0.18], neonMat, false);
+    mb.addBox([sx0 + 0.05, yBot + 0.07, zPos - 0.18], [sx0 + 0.13, yTop - 0.07, zPos + 0.18], neonMat, false);
+    mb.addBox([sx1 - 0.13, yBot + 0.07, zPos - 0.18], [sx1 - 0.05, yTop - 0.07, zPos + 0.18], neonMat, false);
+
+    // Distinct stylized cyberpunk neon sign patterns (katakana bars, dual vertical rails, rings, stepped blocks!)
+    const segs = Math.max(3, Math.floor((yTop - yBot) / 1.05));
+    for (let b = 0; b < segs; b++) {
+      const by = yBot + 0.65 + b * ((yTop - yBot - 1.3) / Math.max(1, segs - 1));
+      const m = (b % 3 === 1) ? trimMat : neonMat;
+      if (style === 0) {
+        // Horizontal stacked cyber-katakana bars with asymmetric vertical ticks
+        mb.addBox([sx0 + 0.22, by + 0.12, zPos - 0.17], [sx1 - 0.22, by + 0.21, zPos + 0.17], m, false);
+        mb.addBox([sx0 + 0.26, by - 0.14, zPos - 0.17], [sx1 - 0.34, by - 0.05, zPos + 0.17], neonMat, false);
+        const vx = (b % 2 === 0) ? (sx1 - 0.34) : (sx0 + 0.28);
+        mb.addBox([vx, by - 0.22, zPos - 0.17], [vx + 0.09, by + 0.20, zPos + 0.17], m, false);
+      } else if (style === 1) {
+        // Futuristic glowing neon rings & vertical pulse bars (12x6 smooth octahedral tori -> fast BVH!)
+        if (b % 2 === 0) {
+          mb.addTorus(scx, by, zPos - 0.15, 0.28, 0.042, 12, 6, m, Math.PI * 0.5, 0);
+          mb.addTorus(scx, by, zPos + 0.15, 0.28, 0.042, 12, 6, m, Math.PI * 0.5, 0);
+        } else {
+          mb.addBox([sx0 + 0.24, by - 0.05, zPos - 0.17], [sx1 - 0.24, by + 0.05, zPos + 0.17], trimMat, false);
+          mb.addBox([sx0 + 0.34, by - 0.22, zPos - 0.17], [sx1 - 0.34, by - 0.14, zPos + 0.17], neonMat, false);
+        }
+      } else {
+        // Sleek dual-column arcade equalizer / data bars
+        const w1 = 0.22 + ((b * 37) % 40) * 0.012;
+        mb.addBox([sx0 + 0.22, by - 0.08, zPos - 0.17], [Math.min(sx1 - 0.22, sx0 + 0.22 + w1), by + 0.08, zPos + 0.17], m, false);
+        mb.addBox([sx0 + 0.22, by + 0.16, zPos - 0.17], [sx1 - 0.28, by + 0.23, zPos + 0.17], neonMat, false);
+      }
+    }
+  };
+
+  // Left facade iconic signs (Cyan, Magenta, Acid Lime)
+  addVerticalNeonSign(-1, -5.2, 3.9, 9.6,  2.55, 8, 7, 1);  // Electric Cyan rings & bars
+  addVerticalNeonSign(-1,  1.2, 4.2, 11.4, 2.75, 7, 8, 0);  // Giant Hot Magenta katakana pylon
+  addVerticalNeonSign(-1, 12.6, 3.8, 10.2, 2.60, 10, 8, 2); // Acid Emerald cyber-data pylon
+  // Right facade iconic signs (Magenta, Warm Amber, Cyan/Violet)
+  addVerticalNeonSign( 1, -3.4, 3.8, 10.4, 2.65, 7, 9, 0);  // Huge Hot Magenta foreground sign
+  addVerticalNeonSign( 1,  2.8, 3.6, 8.6,  2.40, 9, 7, 2);  // Warm Sodium Amber ramen/arcade sign
+  addVerticalNeonSign( 1, 14.2, 4.0, 11.8, 2.75, 8, 11, 1); // Giant Cyan/Violet ring canyon sign
+
+  // Distant Hero Neon Mega-Arch, Recessed Underpass Tunnel & Concentric Billboard (z = 21.3)
+  mb.addBox([-5.2, 8.6, 21.1], [5.2, 13.8, 21.55], 3, false);
+  mb.addBox([-5.0, 8.8, 20.95], [5.0, 9.05, 21.15], 7, false);
+  mb.addBox([-5.0, 13.55, 20.95], [5.0, 13.80, 21.15], 8, false);
+  mb.addBox([-5.0, 8.8, 20.95], [-4.75, 13.80, 21.15], 7, false);
+  mb.addBox([4.75, 8.8, 20.95], [5.0, 13.80, 21.15], 8, false);
+  mb.addTorus(0.0, 11.3, 20.85, 1.85, 0.11, 36, 12, 7, Math.PI * 0.5, 0);
+  mb.addTorus(0.0, 11.3, 20.78, 1.15, 0.08, 32, 10, 8, Math.PI * 0.5, 0);
+  // Street-level glowing portal frame with deep dark industrial tunnel shutters & warm horizon exit bar!
+  mb.addBox([-2.8, 0.0, 21.1], [-2.55, 4.8, 21.55], 11, false);
+  mb.addBox([2.55, 0.0, 21.1], [2.8, 4.8, 21.55], 11, false);
+  mb.addBox([-2.8, 4.55, 21.1], [2.8, 4.8, 21.55], 8, false);
+  mb.addBox([-2.55, 0.0, 21.45], [2.55, 4.55, 21.62], 14, false); // Dark glossy smoked-glass tunnel doors
+  mb.addBox([-1.9, 2.30, 21.40], [1.9, 2.42, 21.48], 9, false);   // Warm amber horizontal beacon slit inside portal
+  mb.addBox([-0.05, 0.0, 21.38], [0.05, 4.55, 21.48], 3, false);  // Center steel divider mullion
+
+  // --- 5. Street Furniture, Chrome Bollards, Streetlamps & Optical Crystal Kiosk ---
+  // Sleek Brushed Chrome Streetlamp Poles + Warm Sodium / Cyan Glow Heads along both curbs
+  for (const lz of [-9.5, -1.8, 12.2]) {
+    for (const side of [-1, 1]) {
+      const px = side * 4.75;
+      mb.addCylinder(px, 0.16, 4.65, lz, 0.085, 0.065, 14, 4, true);
+      const ax0 = side < 0 ? px : px - 1.15;
+      const ax1 = side < 0 ? px + 1.15 : px;
+      mb.addBox([ax0, 4.56, lz - 0.06], [ax1, 4.68, lz + 0.06], 3, false);
+      const hx = side < 0 ? px + 0.95 : px - 0.95;
+      mb.addBox([hx - 0.24, 4.46, lz - 0.14], [hx + 0.24, 4.56, lz + 0.14], (lz === -1.8) ? 8 : 9, false);
+    }
+  }
+
+  // Brushed Chrome Sidewalk Bollards with tiny cyan/magenta top rings
+  for (let bz = -11.0; bz <= 16.0; bz += 3.0) {
+    if (Math.abs(bz - 5.8) < 1.0 || Math.abs(bz - 8.8) < 1.0) continue;
+    for (const side of [-1, 1]) {
+      const bx = side * 4.55;
+      mb.addCylinder(bx, 0.16, 0.92, bz, 0.07, 0.065, 12, 4, false);
+      mb.addCylinder(bx, 0.86, 0.90, bz, 0.074, 0.074, 12, side < 0 ? 8 : 7, false);
+    }
+  }
+
+  // Hero Futuristic Glass & Dichroic Optical Street Kiosk on Left Sidewalk (z = -0.8, x = -5.8)
+  // Showcases iridescent thin-film glass + Cauchy dispersive crystal hologram prism catching neon rays!
+  mb.addBox([-6.35, 0.16, -2.0], [-5.25, 0.36, 0.4], 3, true);
+  mb.addBox([-6.35, 2.72, -2.0], [-5.25, 2.92, 0.4], 3, false);
+  mb.addBox([-5.30, 2.66, -1.95], [-5.22, 2.74, 0.35], 10, false); // Acid lime canopy strip
+  mb.addBox([-6.32, 0.36, -1.96], [-5.28, 2.72, -1.90], 5, false); // Thin-film glass back
+  mb.addBox([-6.32, 0.36,  0.34], [-5.28, 2.72,  0.40], 5, false); // Thin-film glass front
+  mb.addCylinder(-5.80, 0.36, 1.05, -0.80, 0.36, 0.28, 18, 16, false); // Brushed copper pedestal
+  mb.addOctaCrystal(-5.80, 1.78, -0.80, 0.38, 0.62, 0.38, 8, 15, 0.35); // Cauchy crystal hologram diamond!
+
+  // Glowing Ramen / Noodle Stall Counter on Right Sidewalk (z = 2.4, x = +5.9)
+  mb.addBox([5.35, 0.16, 1.1], [6.85, 1.05, 4.1], 3, true);
+  mb.addBox([5.30, 1.04, 1.05], [6.40, 1.12, 4.15], 16, false); // Gleaming wet copper bar counter
+  mb.addBox([5.45, 2.72, 1.2], [5.65, 2.90, 4.0], 9, false);    // Warm amber lantern bar
+
+  // Towering background skyline spires & glowing aviation beacons piercing the rainy night mist!
+  mb.addBox([-8.8, 18.5, 17.5], [-4.8, 26.5, 22.8], 2, false);
+  mb.addBox([4.6, 18.5, 16.5], [8.8, 28.0, 22.8], 2, false);
+  mb.addBox([-7.0, 26.5, 19.6], [-6.6, 27.1, 20.0], 7, false); // Distant rooftop magenta beacon
+  mb.addBox([6.4, 28.0, 19.2], [6.8, 28.6, 19.6], 8, false);   // Distant rooftop cyan beacon
+
+  // Hanging overhead power/fiber cables draped across the canyon (catching cyan/magenta glints!)
+  for (const cz of [-6.8, -0.4, 11.4, 16.5]) {
+    const cy = cz === -0.4 ? 8.2 : 9.4;
+    mb.addBox([-7.2, cy, cz], [7.2, cy + 0.05, cz + 0.05], 3, false);
+    mb.addBox([-7.2, cy - 0.55, cz + 0.35], [7.2, cy - 0.50, cz + 0.40], 3, false);
+  }
+
+  // Analytic Showcase Spheres: Floating Holographic Chrome & Crystal Orbs hovering by the kiosk & viaduct!
+  const spheres = [
+    { center: [-5.80, 1.78,  1.25], radius: 0.24, mat_id: 4, flags: 0 },  // Mirror chrome orb reflecting neon canyon
+    { center: [ 5.65, 1.55, -2.80], radius: 0.26, mat_id: 15, flags: 0 }, // Cauchy crystal orb refracting magenta/cyan
+    { center: [ 0.00, 4.45,  7.30], radius: 0.32, mat_id: 4, flags: 0 },  // Suspended mirror sphere under viaduct!
+  ];
+
+  // --- 6. Richly Colored Physical Area & Point Lights (Driving Real Volumetric Halos, Rain Glints & Neon GI!) ---
+  const lights = [
+    // Foreground Electric Cyan left sign glow
+    makePointLight([-4.1, 6.4, -5.2], 0.35, [0.06, 0.90, 1.0], 240.0, 2),
+    // Foreground Hot Magenta right sign glow
+    makePointLight([ 4.1, 6.8, -3.4], 0.35, [1.0, 0.09, 0.56], 270.0, 2),
+    // Mid-street Giant Magenta left tower sign
+    makePointLight([-4.0, 7.2,  1.2], 0.40, [1.0, 0.10, 0.58], 290.0, 2),
+    // Warm Sodium Amber ramen stall & sidewalk lantern pool
+    makePointLight([ 4.6, 2.4,  2.6], 0.28, [1.0, 0.46, 0.10], 185.0, 4),
+    // Acid Emerald kiosk glow (illuminates Cauchy crystal diamond + left sidewalk!)
+    makePointLight([-4.8, 2.3, -0.8], 0.26, [0.16, 1.0, 0.48], 130.0, 4),
+    // Streetlamp pools (warm sodium foreground + cyan mid)
+    makePointLight([-3.6, 4.2, -9.5], 0.25, [1.0, 0.52, 0.14], 150.0, 4),
+    makePointLight([ 3.6, 4.2, -9.5], 0.25, [1.0, 0.52, 0.14], 150.0, 4),
+    makePointLight([-3.6, 4.2, -1.8], 0.25, [0.12, 0.88, 1.0], 145.0, 2),
+    // Skybridge viaduct underside cyan/magenta dual wash + electric violet face glow
+    makePointLight([ 0.0, 4.7,  7.3], 0.35, [0.58, 0.18, 1.0], 220.0, 2),
+    makeAreaLight([-1.5, 5.05, 7.3], [0.7, 0, 0], [0, 0, 0.8], [0, -1, 0], 120, [0.08, 0.92, 1.0], 28.0, 2),
+    makeAreaLight([ 1.5, 5.05, 7.3], [0.7, 0, 0], [0, 0, 0.8], [0, -1, 0], 120, [1.0, 0.12, 0.58], 28.0, 2),
+    // Far canyon Acid Lime & Cyan signs + distant Magenta/Cyan mega-billboard wash!
+    makePointLight([-4.1, 6.8, 12.6], 0.38, [0.16, 1.0, 0.48], 230.0, 2),
+    makePointLight([ 4.0, 7.6, 14.2], 0.40, [0.08, 0.92, 1.0], 260.0, 2),
+    makePointLight([ 0.0, 10.8, 19.2], 0.65, [1.0, 0.14, 0.62], 520.0, 2),
+    makePointLight([ 0.0, 3.4, 19.6], 0.40, [0.52, 0.18, 1.0], 210.0, 4),
+  ];
+
+  // --- 7. 4 Cinematic Camera Bookmarks (F1-F4) ---
+  const bookmarks = [
+    { pos: [ 0.45, 1.65, -12.6], yaw: -0.02, pitch:  0.07 }, // F1 · Neon Boulevard (iconic rain-canyon hero shot!)
+    { pos: [-1.10, 0.68,  -6.8], yaw:  0.10, pitch:  0.09 }, // F2 · Puddle Reflections (low cinematic neon mirror view!)
+    { pos: [ 0.00, 1.68,   7.2], yaw:  0.00, pitch:  0.06 }, // F3 · Under Skybridge (dry shelter looking into neon rain!)
+    { pos: [ 0.00, 7.58,   5.8], yaw:  Math.PI, pitch: -0.22 }, // F4 · Skybridge Overlook (looking down glowing boulevard!)
+  ];
+
+  return {
+    mb, mats, lights, spheres, bookmarks,
+    floorHeightFn: (x, z, curFootY = 0) => {
+      // Allow standing up on the skybridge deck when teleported to F4 or flying!
+      if (curFootY > 4.2 && z >= 4.2 && z <= 9.6 && Math.abs(x) <= 6.8) return 5.86;
+      if (Math.abs(x) >= 4.35) return 0.16; // Sidewalks
+      return 0.0; // Wet asphalt street
+    },
+    bounds: { xMin: -6.5, xMax: 6.5, zMin: -15.2, zMax: 20.5 },
+  };
+}
+
+// ============================================================================
 // Turbo Extra-World Controller (drop-in parity with WASM camera/walk/uniforms)
 // ============================================================================
 export class TurboExtraWorldController {
@@ -1466,6 +1792,7 @@ export class TurboExtraWorldController {
     else if (levelId === 7) scene = buildSunlitMuseum();
     else if (levelId === 8) scene = buildCelestialOrrery();
     else if (levelId === 9) scene = buildSunkenCathedral();
+    else if (levelId === 10) scene = buildCyberpunkStreet();
     else {
       this.active = false;
       this.levelId = -1;

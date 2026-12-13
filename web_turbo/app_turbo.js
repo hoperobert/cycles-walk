@@ -4,7 +4,7 @@
 // paired with Online GPU vMF Path Guiding, World-Space GI Cache, Sobol-Burley QMC,
 // Multiscatter GGX, packed f16/u8 G-Buffer & HDR buffers, 2-pass separable denoiser, & FidelityFX CAS!
 
-import { TURBO_EXTRA_LEVELS, TurboExtraWorldController } from './scenes_turbo.js';
+import { TURBO_EXTRA_LEVELS, TurboExtraWorldController } from './scenes_turbo.js?v=14';
 
 const VIEW_NAMES = [
   'AgX (Blender 5.3)',
@@ -258,13 +258,14 @@ async function main() {
 
   // 3. Compile TURBO WGSL shaders (PathTrace + SVGF Temporal Reprojection + On-Chip SRAM Denoise + OCIO Display)
   setStatus('Compiling Turbo SVGF-RT + vMF + f16 WGSL pipelines...');
+  const SHADER_VER = 'v=14';
   const [ptWgsl, tmpWgsl, dnWgsl, dispWgsl, waterWgsl, cloudWgsl] = await Promise.all([
-    loadText('../shaders_turbo/pathtrace_turbo.wgsl'),
-    loadText('../shaders_turbo/temporal_turbo.wgsl'),
-    loadText('../shaders_turbo/denoise_turbo.wgsl'),
-    loadText('../shaders_turbo/display_turbo.wgsl'),
-    loadText('../shaders_turbo/water_sim_turbo.wgsl'),
-    loadText('../shaders_turbo/clouds_turbo.wgsl'),
+    loadText(`../shaders_turbo/pathtrace_turbo.wgsl?${SHADER_VER}`),
+    loadText(`../shaders_turbo/temporal_turbo.wgsl?${SHADER_VER}`),
+    loadText(`../shaders_turbo/denoise_turbo.wgsl?${SHADER_VER}`),
+    loadText(`../shaders_turbo/display_turbo.wgsl?${SHADER_VER}`),
+    loadText(`../shaders_turbo/water_sim_turbo.wgsl?${SHADER_VER}`),
+    loadText(`../shaders_turbo/clouds_turbo.wgsl?${SHADER_VER}`),
   ]);
 
   const lutSampler = device.createSampler({
@@ -316,6 +317,7 @@ async function main() {
     5: [-3.06, -7.16, 3.06, 10.56, -0.04],  // Prism Conservatory reflecting pool
     6: [-6.02, -6.02, 6.02, 6.02, -0.05],   // Obsidian Bathhouse thermal basin
     9: [-10.0, -14.0, 10.0, 16.0, -0.04],   // Sunken Cathedral flooded nave
+    10: [-4.4, -15.0, 4.4, 20.0, 0.0],       // Cyberpunk Neon Street seamless puddle wave solver
   };
   const waterTexA = device.createTexture({ label: 'WaterSimA', size: [WATER_RES, WATER_RES], format: 'rgba32float', usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC });
   const waterTexB = device.createTexture({ label: 'WaterSimB', size: [WATER_RES, WATER_RES], format: 'rgba32float', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
@@ -349,6 +351,7 @@ async function main() {
     7: [0.005, 0.70, 0.00, 0.0, [1.00, 0.98, 0.95]],
     8: [0.011, 0.70, 0.04, 0.0, [1.00, 0.97, 0.92]],
     9: [0.014, 0.65, 0.06, 0.0, [0.97, 0.96, 0.93]],
+    10: [0.020, 0.58, 0.10, 0.0, [0.70, 0.78, 0.96]], // Cyberpunk night-rain neon mist
   };
   const fog = { density: 0, g: 0.6, falloff: 0, baseY: 0, color: [1, 1, 1], domain: 30 };
 
@@ -908,6 +911,8 @@ async function main() {
     if (lvl === 1) {
       if (weather.preset !== 'clear') weather.savedOutdoorPreset = weather.preset;
       applyWeatherPreset('clear', true);
+    } else if (lvl === 10 && weather.preset !== 'rain' && weather.preset !== 'storm') {
+      applyWeatherPreset('rain', true);
     } else {
       const restore = weather.savedOutdoorPreset || (WEATHER_PRESETS[weather.preset] ? weather.preset : null);
       weather.savedOutdoorPreset = null;
@@ -1084,7 +1089,7 @@ async function main() {
   $('rng-fog').addEventListener('input', (e) => { fog.density = parseFloat(e.target.value); $('val-fog').textContent = fog.density.toFixed(3); writeEnvUniforms(); invalidateGiCache(); });
   $('rng-fogg').addEventListener('input', (e) => { fog.g = parseFloat(e.target.value); $('val-fogg').textContent = fog.g.toFixed(2); writeEnvUniforms(); resetAccum(); });
   $('rng-fogh').addEventListener('input', (e) => { fog.falloff = parseFloat(e.target.value); $('val-fogh').textContent = fog.falloff.toFixed(2); writeEnvUniforms(); invalidateGiCache(); });
-  const defaultWeather = WEATHER_PRESETS[initWeatherParam] ? initWeatherParam : (initLevel === 1 ? 'clear' : 'cloudy');
+  const defaultWeather = WEATHER_PRESETS[initWeatherParam] ? initWeatherParam : (initLevel === 1 ? 'clear' : (initLevel === 10 ? 'rain' : 'cloudy'));
   applyWeatherPreset(defaultWeather, true);
   $('btn-svgf').addEventListener('click', () => {
     state.realTimeSvgf = !state.realTimeSvgf;
@@ -1326,23 +1331,20 @@ async function main() {
     const activeBounces = state.maxBounces;
     const cbMotion = traceRays && useSvgf && state.inMotionMode && state.temporalValid;
 
-    // Progressive Multi-SPP Settle Ramp: 1 SPP checkerboard-SVGF moving -> 2 SPP handoff -> 2/4/8 SPP adaptive batching
+    // TDR-Safe Progressive Multi-SPP Settle Ramp (never exceeds 2-4 SPP/submit -> zero Windows TDR / iOS watchdog kills!)
     let spp = 0;
     if (traceRays) {
       if (targetSpp > 0) {
-        spp = Math.min(4, Math.max(1, targetSpp - state.sampleCount));
+        spp = Math.min(2, Math.max(1, targetSpp - state.sampleCount));
       } else if (state.inMotionMode) {
         spp = 1;
       } else if (state.waterAlive) {
         spp = 1;
       } else if (justSettled) {
-        // Keep 1 SPP on frame 1 after release -> identical frame time & seamless 90% temporal handoff (zero hitch/flicker!)
         spp = 1;
       } else if (state.sampleCount >= 40) {
-        spp = Math.min(8, Math.max(1, state.maxSpp - state.sampleCount));
+        spp = Math.min(isTouch ? 2 : 4, Math.max(1, state.maxSpp - state.sampleCount));
       } else if (state.sampleCount >= 16) {
-        spp = Math.min(4, Math.max(1, state.maxSpp - state.sampleCount));
-      } else if (state.sampleCount >= 6) {
         spp = Math.min(2, Math.max(1, state.maxSpp - state.sampleCount));
       } else {
         spp = 1;
@@ -1670,7 +1672,7 @@ async function main() {
       : wasm.step_player(dt, fwd, right, up, sprint, jump);
     // Living water + dynamic rain/thunderstorm clock & sheet-lightning flashes
     const weatherLive = weather.rain > 0.02 || weather.lightning;
-    if (weatherLive || state.inMotionMode) {
+    if (weatherLive) {
       weather.cloudTime += dt;
       if (weather.lightning) {
         if (now >= weather.nextLightningAt) {

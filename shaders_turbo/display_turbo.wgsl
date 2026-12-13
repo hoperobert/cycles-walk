@@ -184,17 +184,23 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var hdr = fetch_hdr_bilinear(in.uv);
     hdr = apply_luma_cas(hdr, px, py, du.cas_strength);
 
-    // Ultra-fast 4-tap soft-clamped Fog Glow Bloom (6x fewer reads than stock 24-tap, zero cross-ghosting!)
+    // Blender Compositor Glare -> Dual-Ring Fog Glow Bloom (8 fast f16 reads: tight +-2px neon halo + wide +-5px atmospheric aura, zero diagonal ghost dots!)
     if (du.bloom_strength > 0.001) {
-        let th = vec3<f32>(1.5);
-        let cap = vec3<f32>(3.2);
-        let glow = (
-            min(max(fetch_hdr(px + 3, py + 3) - th, vec3<f32>(0.0)), cap) +
-            min(max(fetch_hdr(px - 3, py + 3) - th, vec3<f32>(0.0)), cap) +
-            min(max(fetch_hdr(px + 3, py - 3) - th, vec3<f32>(0.0)), cap) +
-            min(max(fetch_hdr(px - 3, py - 3) - th, vec3<f32>(0.0)), cap)
+        let th = vec3<f32>(1.35);
+        let cap = vec3<f32>(3.6);
+        let g_inner = (
+            min(max(fetch_hdr(px + 2, py) - th, vec3<f32>(0.0)), cap) +
+            min(max(fetch_hdr(px - 2, py) - th, vec3<f32>(0.0)), cap) +
+            min(max(fetch_hdr(px, py + 2) - th, vec3<f32>(0.0)), cap) +
+            min(max(fetch_hdr(px, py - 2) - th, vec3<f32>(0.0)), cap)
         ) * 0.25;
-        hdr += glow * du.bloom_strength;
+        let g_outer = (
+            min(max(fetch_hdr(px + 5, py + 5) - th, vec3<f32>(0.0)), cap) +
+            min(max(fetch_hdr(px - 5, py + 5) - th, vec3<f32>(0.0)), cap) +
+            min(max(fetch_hdr(px + 5, py - 5) - th, vec3<f32>(0.0)), cap) +
+            min(max(fetch_hdr(px - 5, py - 5) - th, vec3<f32>(0.0)), cap)
+        ) * 0.25;
+        hdr += (g_inner * 0.62 + g_outer * 0.38) * du.bloom_strength;
     }
 
     var srgb = eval_blender_view_transform(hdr);

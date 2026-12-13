@@ -135,7 +135,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 best_fb = nv;
             }
 
-            if (ng.demod != cg.demod) { continue; }
+            if (ng.demod != cg.demod || ng.is_glossy != cg.is_glossy) { continue; }
             if (cg.demod == 0u && alb_d2 > 0.12) { continue; }
             let ndot = max(dot(cg.normal, ng.normal), 0.0);
             let d_lim = max(0.14 * cg.depth, 0.14);
@@ -144,8 +144,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 m2 += nv * nv;
                 stat_cnt += 1.0;
 
-                // Distance-weighted Gaussian-like falloff for crisp checkerboard & disocclusion fill
-                let dist_w = exp(-f32(dx * dx + dy * dy) * 0.45);
+                // Tight distance-weighted Gaussian falloff preserves crisp shadow edges on checkerboard & disocclusion fill
+                let dist_w = exp(-f32(dx * dx + dy * dy) * 0.85);
                 let w_alb = select(exp(-alb_d2 / (2.0 * 0.14 * 0.14)), 1.0, cg.demod != 0u);
                 let bw = dist_w * w_alb * pow(ndot, 12.0) * exp(-dd / max(0.06 * cg.depth, 0.06));
                 sp_sum += nv * bw;
@@ -205,7 +205,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             var h_sum = vec3<f32>(0.0);
             var h_len_sum = 0.0;
             var h_w = 0.0;
-            let d_tol = max(0.08 * expected_prev_d, 0.14);
+            let cross_res = (tu.prev_width != tu.width || tu.prev_height != tu.height);
+            let d_tol = max(0.08 * expected_prev_d, 0.14) * select(1.0, 1.8, cross_res);
+            let n_tol = select(0.88, 0.78, cross_res);
 
             for (var k = 0; k < 4; k = k + 1) {
                 let sx = x0 + oxs[k];
@@ -213,12 +215,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 if (sx < 0 || sx >= pw_i || sy < 0 || sy >= ph_i) { continue; }
                 let pidx = u32(sy) * tu.prev_width + u32(sx);
                 let pg = unpack_g(prev_gbuf[pidx]);
-                if (pg.demod != cg.demod) { continue; }
-                if (cg.demod == 0u && dot(cg.albedo - pg.albedo, cg.albedo - pg.albedo) > 0.12) { continue; }
+                if (pg.demod != cg.demod || pg.is_glossy != cg.is_glossy) { continue; }
+                if (cg.demod == 0u && dot(cg.albedo - pg.albedo, cg.albedo - pg.albedo) > select(0.12, 0.22, cross_res)) { continue; }
 
                 let ok_sky = is_sky && pg.depth >= 99.0;
                 let ok_geo = !is_sky && pg.depth < 99.0 &&
-                             dot(cg.normal, pg.normal) > 0.88 &&
+                             dot(cg.normal, pg.normal) > n_tol &&
                              abs(expected_prev_d - pg.depth) < d_tol;
                 if (ok_sky || ok_geo) {
                     let ph = prev_hist[pidx];
@@ -238,9 +240,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    // 3. 3x3 Variance-Guided Anti-Ghosting Neighborhood Clamping
-    //    (Tighter on specular/water so reflections stay crisp & lag-free; wider on diffuse GI!)
-    if (hist_valid && stat_cnt >= 2.0) {
+    // 3. 5x5 Variance-Guided Anti-Ghosting Neighborhood Clamping — ONLY during active motion (tu.mode == 1u)!
+    //    When stationary (tu.mode == 2u, right after letting go), there is NO motion ghosting — clamping the
+    //    clean 24-frame history against a noisy 1-SPP frame would re-inject grain & brightness shift on release!
+    if (tu.mode == 1u && hist_valid && stat_cnt >= 2.0) {
         let mean = m1 / stat_cnt;
         let sigma = sqrt(max(m2 / stat_cnt - mean * mean, vec3<f32>(0.0)));
         let k_clamp = select(1.50, 2.65, cg.demod != 0u);
