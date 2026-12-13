@@ -522,7 +522,7 @@ function buildTurboBvh(mb, materials) {
       const scale = BINS / (cMax - cMin);
       for (let i = first; i < first + count; i++) {
         const ti = idx[i];
-        const b = Math.min(BINS - 1, Math.floor((cArr[ti] - cMin) * scale));
+        const b = Math.max(0, Math.min(BINS - 1, Math.floor((cArr[ti] - cMin) * scale)));
         bCount[b]++;
         if (minX[ti] < bMinX[b]) bMinX[b] = minX[ti];
         if (minY[ti] < bMinY[b]) bMinY[b] = minY[ti];
@@ -1492,8 +1492,10 @@ export class TurboExtraWorldController {
   }
 
   applyBookmark(idx) {
-    if (!this.scene) return;
-    const bm = this.scene.bookmarks[idx % this.scene.bookmarks.length];
+    if (!this.scene || this.scene.bookmarks.length === 0) return;
+    const len = this.scene.bookmarks.length;
+    const safeIdx = (((idx | 0) % len) + len) % len;
+    const bm = this.scene.bookmarks[safeIdx];
     this.camPos = [bm.pos[0], bm.pos[1], bm.pos[2]];
     this.yaw = bm.yaw;
     this.pitch = bm.pitch;

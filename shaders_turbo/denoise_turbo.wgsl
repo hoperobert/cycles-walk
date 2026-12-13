@@ -16,7 +16,7 @@ struct DenoiseParams {
     enabled: u32,
     use_temporal_len: u32, // 1u = accum_src.a holds per-pixel SVGF temporal history length (1..24)!
     final_remod: u32,      // 1u = remodulate albedo & expand Reinhard on pass_v; 0u = keep demodulated for cascade 2!
-    pad2: u32,
+    is_motion: u32,        // 1u = active camera motion -> caps filter eff_spp at 9 so Cascade 1+2 NEVER shut off mid-move!
 }
 
 @group(0) @binding(0) var<uniform> params: DenoiseParams;
@@ -71,7 +71,8 @@ fn load_into_shared_f32(slot: u32, idx: u32) {
     // Effective SPP is PER PIXEL: SVGF history length when temporal is active, else the pixel's own sample count
     // (gbuf.w bits 8..) -> freshly re-converging pixels get stronger filtering while converged ones stay razor sharp.
     let px_n = f32(g.w >> 8u);
-    let eff_spp = select(select(max(f32(params.sample_count), 1.0), clamp(px_n, 1.0, 512.0), px_n >= 1.0), clamp(src.a, 1.0, 512.0), params.use_temporal_len != 0u);
+    var eff_spp = select(select(max(f32(params.sample_count), 1.0), clamp(px_n, 1.0, 512.0), px_n >= 1.0), clamp(src.a, 1.0, 512.0), params.use_temporal_len != 0u);
+    if (params.is_motion != 0u) { eff_spp = min(eff_spp, 9.0); }
     var v = src.rgb;
     if (is_d) { v = v / safe_albedo(alb); }
     else if (is_g) { v = to_reinhard(v); }

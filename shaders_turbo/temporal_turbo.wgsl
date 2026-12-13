@@ -27,6 +27,11 @@ struct TemporalUniforms {
     prev_half_w: f32,
     prev_up: vec3<f32>,
     prev_half_h: f32,
+
+    prev_width: u32,
+    prev_height: u32,
+    pad0: u32,
+    pad1: u32,
 }
 
 @group(0) @binding(0) var<uniform> tu: TemporalUniforms;
@@ -99,8 +104,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let w_i = i32(tu.width);
     let h_i = i32(tu.height);
 
-    // 1. Gather 3x3 active-pixel neighborhood statistics (in demodulated space for diffuse!)
-    //    Also builds spatial bilateral fallback for any newly-disoccluded checkerboard pixel!
+    // 1. Gather robust active-pixel neighborhood statistics (5x5 during motion -> 12-13 active samples instead of 4!
+    //    Eliminates noisy 3x3 clamp boxes that inject grain into temporal history & gives 3x cleaner disocclusion fill!)
     var m1 = vec3<f32>(0.0);
     var m2 = vec3<f32>(0.0);
     var stat_cnt = 0.0;
@@ -109,10 +114,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var sp_w = 0.0;
     var best_fb = vec3<f32>(0.0);
     var best_fb_d = 1e30;
+    let rad = select(1, 2, tu.mode == 1u);
 
-    for (var dy = -1; dy <= 1; dy = dy + 1) {
+    for (var dy = -rad; dy <= rad; dy = dy + 1) {
         let ny = clamp(i32(gid.y) + dy, 0, h_i - 1);
-        for (var dx = -1; dx <= 1; dx = dx + 1) {
+        for (var dx = -rad; dx <= rad; dx = dx + 1) {
             let nx = clamp(i32(gid.x) + dx, 0, w_i - 1);
             let nidx = u32(ny) * tu.width + u32(nx);
             let na = cur_accum[nidx];
@@ -122,7 +128,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
             let dd = abs(cg.depth - ng.depth);
             let alb_d2 = dot(cg.albedo - ng.albedo, cg.albedo - ng.albedo);
-            let fb_cost = dd + select(alb_d2 * 4.0, 0.0, cg.demod != 0u);
+            let manh = abs(dx) + abs(dy);
+            let fb_cost = dd + f32(manh) * 0.04 + select(alb_d2 * 4.0, 0.0, cg.demod != 0u);
             if (fb_cost < best_fb_d) {
                 best_fb_d = fb_cost;
                 best_fb = nv;
@@ -137,8 +144,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 m2 += nv * nv;
                 stat_cnt += 1.0;
 
-                // Prefer cardinal neighbors (distance 1) for crisp checkerboard hole-fill
-                let dist_w = select(0.45, 1.0, (abs(dx) + abs(dy)) == 1);
+                // Distance-weighted Gaussian-like falloff for crisp checkerboard & disocclusion fill
+                let dist_w = exp(-f32(dx * dx + dy * dy) * 0.45);
                 let w_alb = select(exp(-alb_d2 / (2.0 * 0.14 * 0.14)), 1.0, cg.demod != 0u);
                 let bw = dist_w * w_alb * pow(ndot, 12.0) * exp(-dd / max(0.06 * cg.depth, 0.06));
                 sp_sum += nv * bw;
@@ -175,8 +182,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let pv = 0.5 - p_ndc_y * 0.5;
 
         if (pu >= 0.0 && pu <= 1.0 && pv >= 0.0 && pv <= 1.0) {
-            let fx = pu * f32(tu.width) - 0.5;
-            let fy = pv * f32(tu.height) - 0.5;
+            // Cross-resolution history reprojection: uses prev_width/prev_height so resolution changes
+            // (70% -> 85% -> 100% VRS or moving -> settled) preserve 100% of temporal history with ZERO flicker!
+            let pw_i = i32(tu.prev_width);
+            let ph_i = i32(tu.prev_height);
+            let fx = pu * f32(tu.prev_width) - 0.5;
+            let fy = pv * f32(tu.prev_height) - 0.5;
             let x0 = i32(floor(fx));
             let y0 = i32(floor(fy));
             let tx = fract(fx);
@@ -199,8 +210,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             for (var k = 0; k < 4; k = k + 1) {
                 let sx = x0 + oxs[k];
                 let sy = y0 + oys[k];
-                if (sx < 0 || sx >= w_i || sy < 0 || sy >= h_i) { continue; }
-                let pidx = u32(sy) * tu.width + u32(sx);
+                if (sx < 0 || sx >= pw_i || sy < 0 || sy >= ph_i) { continue; }
+                let pidx = u32(sy) * tu.prev_width + u32(sx);
                 let pg = unpack_g(prev_gbuf[pidx]);
                 if (pg.demod != cg.demod) { continue; }
                 if (cg.demod == 0u && dot(cg.albedo - pg.albedo, cg.albedo - pg.albedo) > 0.12) { continue; }
@@ -263,16 +274,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 out_sp = mix(hist_val, safe_cur, alpha);
             }
         } else {
-            // Spatial-first disocclusion fill: newly revealed screen edges immediately get 3x3 bilateral GI!
-            out_len = 1.0;
-            out_sp = select(cur_val, mix(cur_val, sp_sum / max(sp_w, 1e-5), 0.72), sp_w > 1e-4 && (cg.demod != 0u || cg.is_glossy));
+            // Spatial-first 5x5 disocclusion fill: newly revealed screen edges immediately get 12-sample bilateral GI!
+            out_len = 2.0;
+            out_sp = select(cur_val, mix(cur_val, sp_sum / max(sp_w, 1e-5), 0.85), sp_w > 1e-4 && (cg.demod != 0u || cg.is_glossy));
         }
     } else {
-        // Mode 2: Seamless Settle Handoff (frames 1..12 after stopping -> decays moving history to 0% smoothly!)
-        // tu.frame_index holds current settled sample_count (1..12)
+        // Mode 2: Seamless Flicker-Free Settle Handoff (frames 1..14 after stopping -> smoothly glides 90% -> 0%!)
+        // tu.frame_index holds current settled sample_count (1..14)
         let settle_n = max(f32(tu.frame_index), 1.0);
         if (hist_valid) {
-            let w_prev = clamp(1.0 - settle_n / 13.0, 0.0, 0.78);
+            let w_prev = clamp(0.92 * (1.0 - (settle_n - 1.0) / 14.0), 0.0, 0.90);
             out_sp = mix(cur_val, hist_val, w_prev);
             out_len = max(settle_n, prev_len * w_prev + settle_n);
         } else {

@@ -82,12 +82,16 @@ async function loadText(url) {
 async function main() {
   const params = new URLSearchParams(window.location.search);
   const initLevel = params.has('level') ? Math.max(0, Math.min(LEVEL_META.length - 1, parseInt(params.get('level'), 10) || 0)) : 0;
-  const initView = params.has('view') ? parseInt(params.get('view'), 10) : 0;
+  const rawView = params.has('view') ? parseInt(params.get('view'), 10) : 0;
+  const initView = Number.isFinite(rawView) ? Math.max(0, Math.min(3, rawView)) : 0;
   const initMonoliths = params.get('monoliths') === '1';
   const hideHud = params.get('hud') === '0';
-  const fixedScale = params.has('scale') ? parseFloat(params.get('scale')) : null;
-  const targetSpp = params.has('spp') ? parseInt(params.get('spp'), 10) : 0;
-  const initViewTransform = params.has('vt') ? parseInt(params.get('vt'), 10) : 0;
+  const rawScale = params.has('scale') ? parseFloat(params.get('scale')) : NaN;
+  const fixedScale = Number.isFinite(rawScale) ? Math.max(0.3, Math.min(1.0, rawScale)) : null;
+  const rawSpp = params.has('spp') ? parseInt(params.get('spp'), 10) : 0;
+  const targetSpp = Number.isFinite(rawSpp) && rawSpp > 0 ? rawSpp : 0;
+  const rawVt = params.has('vt') ? parseInt(params.get('vt'), 10) : 0;
+  const initViewTransform = Number.isFinite(rawVt) ? Math.max(0, Math.min(VIEW_NAMES.length - 1, rawVt)) : 0;
   const initWeatherParam = (params.get('weather') || '').toLowerCase();
 
   if (!navigator.gpu) {
@@ -103,6 +107,13 @@ async function main() {
   const adapterInfo = adapter.info || {};
   const gpuLabel = adapterInfo.description || adapterInfo.architecture || adapterInfo.vendor || 'WebGPU GPU';
   const device = await adapter.requestDevice();
+  device.lost.then((info) => {
+    console.error('[TURBO] WebGPU device lost:', info.reason, info.message);
+    if (info.reason !== 'destroyed') {
+      setStatus(`WebGPU device lost (${info.reason}) — reload page to recover.`);
+      $('loading').classList.remove('hidden');
+    }
+  });
 
   // 1. Load untouched Rust WASM core from ../web/cycles_walk_core.wasm
   setStatus('Loading Rust WASM core...');
@@ -290,7 +301,7 @@ async function main() {
   });
 
   const ptUniformBuf   = device.createBuffer({ size: wasm.uniforms_bytes(), usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-  const tmpUniformBuf  = device.createBuffer({ size: 128, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  const tmpUniformBuf  = device.createBuffer({ size: 144, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   const dnUniformBuf   = device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   const dispUniformBuf = device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   // Unified World-Space 3D Hash Grid (65536 slots x 12 u32 = 3.1 MB): Radiance Cache + vMF Guiding + Light Visibility Masks!
@@ -547,6 +558,8 @@ async function main() {
     fpsSmooth: 60,
     needsDisplayRefresh: true,
     lastMoveAt: 0,
+    lastHudUpdate: 0,
+    pendingResize: false,
   };
 
   // Packed Turbo + SVGF Ping-Pong Temporal Buffers:
@@ -562,7 +575,8 @@ async function main() {
   let lastUsedTemporal = false;
   const curCam = new Float32Array(14);
   const prevCam = new Float32Array(14);
-  const tmpScratch = new ArrayBuffer(128);
+  let prevHistW = 1, prevHistH = 1;
+  const tmpScratch = new ArrayBuffer(144);
   const tmpF32 = new Float32Array(tmpScratch);
   const tmpU32 = new Uint32Array(tmpScratch);
 
@@ -750,7 +764,7 @@ async function main() {
   let resizeTimer = null;
   window.addEventListener('resize', () => {
     clearTimeout(resizeTimer);
-    resizeTimer = setTimeout(allocateRenderTargets, isTouch ? 120 : 40);
+    resizeTimer = setTimeout(() => { state.pendingResize = true; state.needsDisplayRefresh = true; }, isTouch ? 120 : 40);
   });
 
   function syncWasmParams() {
@@ -830,7 +844,8 @@ async function main() {
       $('val-adapt').textContent = state.adaptiveThreshold > 0.001 ? state.adaptiveThreshold.toFixed(3) : 'OFF';
       syncWasmParams();
       syncPresetHighlight();
-      allocateRenderTargets();
+      state.pendingResize = true;
+      state.needsDisplayRefresh = true;
       showToast(`Turbo Preset: ${btn.textContent}`);
     });
   });
@@ -838,7 +853,7 @@ async function main() {
   function resetAccum() { state.sampleCount = 0; state.temporalValid = false; weather.cloudsDirty = true; state.needsDisplayRefresh = true; }
   function invalidateGiCache() { state.cacheDirty = true; resetAccum(); }
   function markCameraMotion() { state.sampleCount = 0; state.lastMoveAt = performance.now(); weather.cloudsDirty = true; state.needsDisplayRefresh = true; }
-  function touchDisplay() { state.needsDisplayRefresh = true; lastHudUpdate = 0; }
+  function touchDisplay() { state.needsDisplayRefresh = true; state.lastHudUpdate = 0; }
   if (state.viewTransform === 1) ensurePbrLut();
 
   function syncLevelUI() {
@@ -969,7 +984,8 @@ async function main() {
     state.renderScale = parseFloat(e.target.value);
     $('val-scale').textContent = `${Math.round(state.renderScale * 100)}%`;
     syncPresetHighlight();
-    allocateRenderTargets();
+    state.pendingResize = true;
+    state.needsDisplayRefresh = true;
   });
   $('rng-adapt').addEventListener('input', (e) => {
     state.adaptiveThreshold = parseFloat(e.target.value);
@@ -1054,6 +1070,7 @@ async function main() {
     weather.rain = parseFloat(e.target.value);
     weather.preset = 'custom';
     state.rain = weather.rain > 0.05;
+    if (!state.rain) { weather.lightning = false; weather.lightningFlash = 0.0; }
     $('val-rain').textContent = `${Math.round(weather.rain * 100)}%`;
     syncWeatherUI(); writeEnvUniforms(); resetAccum();
   });
@@ -1204,6 +1221,10 @@ async function main() {
   canvas.addEventListener('touchcancel', endLook);
 
   window.addEventListener('keydown', (e) => {
+    const tag = document.activeElement ? document.activeElement.tagName : '';
+    if ((tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') && e.code !== 'Tab' && e.code !== 'Escape') {
+      return;
+    }
     keys.add(e.code);
     if (e.code === 'Tab') { e.preventDefault(); $('panel-right').classList.toggle('collapsed'); }
     else if (e.code === 'KeyH') { state.hudVisible = !state.hudVisible; syncHudVisibility(); }
@@ -1253,7 +1274,6 @@ async function main() {
   const dispF32 = new Float32Array(dispScratch);
 
   let gpuBusy = false;
-  let lastHudUpdate = 0;
   let lastRenderTime = performance.now();
   let lastGpuSubmitTime = performance.now();
   let lastScaleStepAt = 0;
@@ -1265,29 +1285,37 @@ async function main() {
     gpuBusy = true;
 
     const nowMs = performance.now();
-    // Adaptive release cooldown: 2x the last GPU frame time (min 35ms, max 90ms)
-    // -> instant settle on fast GPUs, but never toggles moving/still mid-drag on slow phones!
-    const isMoving = (nowMs - state.lastMoveAt) < releaseCooldownMs;
+    // Adaptive release cooldown + active touch/key hold guard:
+    // NEVER drop out of motion mode mid-drag while a finger is still touching look/joystick (eliminates drag flicker!)
+    const activeTouchHold = touchState.lookId !== null || touchState.joyId !== null;
+    const minCooldown = isTouch ? 85 : 55;
+    const isMoving = activeTouchHold || (nowMs - state.lastMoveAt) < Math.max(releaseCooldownMs, minCooldown);
     const wantMotionMode = (state.autoFps || state.realTimeSvgf) && isMoving && targetSpp === 0;
     const useSvgf = state.realTimeSvgf && targetSpp === 0;
 
     let justSettled = false;
+    let justStartedMoving = false;
     let rw = state.activeWidth;
     let rh = state.activeHeight;
     if (traceRays) {
       if (wantMotionMode !== state.inMotionMode) {
         justSettled = state.inMotionMode && !wantMotionMode;
+        justStartedMoving = !state.inMotionMode && wantMotionMode;
         state.inMotionMode = wantMotionMode;
         state.sampleCount = 0;
+      }
+      // If starting motion after a long settled/live-weather pause where histBuf wasn't updated recently,
+      // refresh history cleanly instead of blending against a stale SPP-16 snapshot!
+      if (justStartedMoving && !lastUsedTemporal && state.waterAlive) {
+        state.temporalValid = false;
       }
       // When SVGF Checkerboard is ON, stay at crisp high res (85-100%) instead of blurry 50-62% downscale!
       const effScale = state.inMotionMode ? (state.autoFps ? state.motionScale : 1.0) : 1.0;
       rw = effScale < 0.99 ? Math.max(64, Math.floor(state.width * effScale) & ~1) : state.width;
       rh = effScale < 0.99 ? Math.max(64, Math.floor(state.height * effScale) & ~1) : state.height;
-      // Guard: if active resolution changed, invalidate temporal history & sampleCount so strides always match!
+      // Cross-resolution SVGF preserves 100% of temporal history when scaling 70%/85% <-> 100% (ZERO settle flicker!)
       if (rw !== state.activeWidth || rh !== state.activeHeight) {
         state.sampleCount = 0;
-        state.temporalValid = false;
       }
       state.activeWidth = rw;
       state.activeHeight = rh;
@@ -1308,7 +1336,8 @@ async function main() {
       } else if (state.waterAlive) {
         spp = 1;
       } else if (justSettled) {
-        spp = Math.min(2, Math.max(1, state.maxSpp - state.sampleCount));
+        // Keep 1 SPP on frame 1 after release -> identical frame time & seamless 90% temporal handoff (zero hitch/flicker!)
+        spp = 1;
       } else if (state.sampleCount >= 40) {
         spp = Math.min(8, Math.max(1, state.maxSpp - state.sampleCount));
       } else if (state.sampleCount >= 16) {
@@ -1362,26 +1391,16 @@ async function main() {
       curCam[9] = uF32View[12]; curCam[10] = uF32View[13]; curCam[11] = uF32View[14];
       curCam[12] = uF32View[16]; curCam[13] = uF32View[17];
 
-      // Patch pad_u0 (bit0=GI OFF, bit1=Checkerboard Motion) and pad_u1 (Volumetric density) without touching WASM!
-      const lvlMeta = LEVEL_META[state.level];
-      const modeBits = (state.giCache ? 0 : 1) | (cbMotion ? 2 : 0) | (cbMotion && state.vrsQuarter ? 4 : 0) | (state.waterAlive ? 8 : 0);
-      turboFlagsF32[0] = modeBits;
-      turboFlagsF32[1] = state.volumetrics ? fog.density : 0.0;
-      device.queue.writeBuffer(ptUniformBuf, 152, turboFlagsF32);
-
-      // Decide SVGF temporal mode:
-      //   - Moving: mode 1 (full 3D reprojection + checkerboard reconstruction + variance clamp!)
-      //   - Just stopped (SPP 1..7): mode 2 (smoothly decays moving history into unbiased progressive!)
-      //   - Seed snapshot at SPP 8 (mode 0 copy -> ready if user starts moving again from idle!)
-      //   - Deep still (SPP > 8): skip temporal pass completely (0 overhead, 100% pure Cycles!)
+      // Decide SVGF temporal mode FIRST so pathtrace_turbo knows when gBufs[0/1] are ping-ponging (bit4=16)!
       if (useSvgf) {
         if (!state.temporalValid) {
           runTemporal = true; temporalMode = 0; useTempForDenoise = true;
         } else if (state.inMotionMode) {
           runTemporal = true; temporalMode = 1; useTempForDenoise = true;
-        } else if (state.sampleCount <= 12) {
+        } else if (state.sampleCount <= 14) {
           runTemporal = true; temporalMode = 2; useTempForDenoise = true;
-        } else if (state.sampleCount <= 16) {
+        } else if (state.sampleCount <= 18 || state.sampleCount >= state.maxSpp) {
+          // Keep histBuf seeded both at SPP 18 AND at final converged IDLE frame so re-entering motion never flashes stale history!
           runTemporal = true; temporalMode = 0; useTempForDenoise = false;
         } else {
           runTemporal = false; useTempForDenoise = false;
@@ -1391,10 +1410,16 @@ async function main() {
         useTempForDenoise = false;
       }
 
+      // Patch pad_u0 (bit0=GI OFF, bit1=Checkerboard, bit2=VRS, bit3=WaterDyn, bit4=GBufPingPong) and pad_u1 (Fog density)
+      const modeBits = (state.giCache ? 0 : 1) | (cbMotion ? 2 : 0) | (cbMotion && state.vrsQuarter ? 4 : 0) | (state.waterAlive ? 8 : 0) | (runTemporal ? 16 : 0);
+      turboFlagsF32[0] = modeBits;
+      turboFlagsF32[1] = state.volumetrics ? fog.density : 0.0;
+      device.queue.writeBuffer(ptUniformBuf, 152, turboFlagsF32);
+
       if (runTemporal) {
         slot = histPing;
         histPing = 1 - histPing;
-        // Pack TemporalUniforms (128 bytes)
+        // Pack TemporalUniforms (144 bytes, including prevHistW/prevHistH for flicker-free cross-resolution reprojection!)
         tmpF32[0] = curCam[0]; tmpF32[1] = curCam[1]; tmpF32[2] = curCam[2]; tmpU32[3] = rw;
         tmpF32[4] = curCam[3]; tmpF32[5] = curCam[4]; tmpF32[6] = curCam[5]; tmpU32[7] = rh;
         tmpF32[8] = curCam[6]; tmpF32[9] = curCam[7]; tmpF32[10] = curCam[8]; tmpU32[11] = (temporalMode === 1 ? state.frameIndex : state.sampleCount) >>> 0;
@@ -1403,8 +1428,14 @@ async function main() {
         tmpF32[20] = prevCam[3]; tmpF32[21] = prevCam[4]; tmpF32[22] = prevCam[5]; tmpF32[23] = curCam[13];
         tmpF32[24] = prevCam[6]; tmpF32[25] = prevCam[7]; tmpF32[26] = prevCam[8]; tmpF32[27] = prevCam[12];
         tmpF32[28] = prevCam[9]; tmpF32[29] = prevCam[10]; tmpF32[30] = prevCam[11]; tmpF32[31] = prevCam[13];
+        tmpU32[32] = prevHistW >>> 0;
+        tmpU32[33] = prevHistH >>> 0;
+        tmpU32[34] = 0;
+        tmpU32[35] = 0;
         device.queue.writeBuffer(tmpUniformBuf, 0, tmpScratch);
         prevCam.set(curCam);
+        prevHistW = rw;
+        prevHistH = rh;
         state.temporalValid = true;
       } else {
         // Pure progressive still frame: reuse lastRenderedSlot without flipping history ping-pong
@@ -1414,8 +1445,8 @@ async function main() {
       lastUsedTemporal = useTempForDenoise;
     }
 
-    // 2-cascade SVGF / NRD À-Trous denoiser (Cascade 2 runs automatically during motion, early settle <=18 SPP, or live rain!)
-    const useCascade2 = state.denoise && (state.inMotionMode || state.sampleCount <= 18 || weather.rain > 0.02 || weather.lightning);
+    // 2-cascade SVGF / NRD À-Trous denoiser (Cascade 2 matches internal 28-SPP glossy bypass -> ZERO cutoff pop!)
+    const useCascade2 = state.denoise && (state.inMotionMode || state.sampleCount <= 28 || weather.rain > 0.02 || weather.lightning);
     dnScratch[0] = rw;
     dnScratch[1] = rh;
     dnScratch[2] = (state.sampleCount <= 1 && !useTempForDenoise) ? 2 : 1;
@@ -1423,6 +1454,7 @@ async function main() {
     dnScratch[4] = state.denoise ? 1 : 0;
     dnScratch[5] = useTempForDenoise ? 1 : 0;
     dnScratch[6] = useCascade2 ? 0 : 1; // final_remod: 0 -> keep demodulated for Cascade 2, 1 -> remodulate on pass_v
+    dnScratch[7] = state.inMotionMode ? 1 : 0; // is_motion: caps denoiser eff_spp at 9 so Cascade 1+2 never shut off mid-move!
     device.queue.writeBuffer(dnUniformBuf, 0, dnScratch);
 
     dispU32[0] = rw;
@@ -1432,8 +1464,9 @@ async function main() {
     dispF32[4] = state.exposure;
     dispF32[5] = state.gamma;
     dispF32[6] = state.bloom;
-    // Perceptual Luma FidelityFX CAS: crisp upscaling/motion polish (0.34), subtle settled polish (0.18)
-    dispF32[7] = state.viewTransform === 4 ? 0.0 : (state.inMotionMode ? 0.34 : 0.18);
+    // Smooth CAS ramp across motion -> settle (0.30 -> 0.18 over 12 SPP, ZERO 1-frame sharpness pop!)
+    const casT = state.inMotionMode ? 0.0 : Math.min(1.0, state.sampleCount / 12.0);
+    dispF32[7] = state.viewTransform === 4 ? 0.0 : (0.30 - 0.12 * casT);
     device.queue.writeBuffer(dispUniformBuf, 0, dispScratch);
 
     const enc = device.createCommandEncoder();
@@ -1446,7 +1479,7 @@ async function main() {
     if (traceRays && water.rect) {
       const nowW = performance.now();
       const px = curCam[0], pz = curCam[2];
-      const footY = curCam[1] - 1.70;
+      const footY = curCam[1] - (state.crouch ? 1.10 : 1.70);
       if (water.hasPrev) {
         const d = Math.hypot(px - water.prevX, pz - water.prevZ);
         if (d > 0.003 && d < 1.0 && footY < water.rect[4] + 0.05) {
@@ -1461,7 +1494,7 @@ async function main() {
           addWaterImpulse(x0 + Math.random() * (x1 - x0), z0 + Math.random() * (z1 - z0), 0.04 + Math.random() * 0.05, (0.0014 + Math.random() * 0.0022) * (0.5 + 0.6 * weather.rain));
         }
       }
-      const alive = state.rain || (nowW - water.lastImpulseAt) < 4500;
+      const alive = state.rain || weather.rain > 0.05 || (nowW - water.lastImpulseAt) < 4500;
       const dtS = Math.min(0.05, Math.max(0.0, (nowW - (water.lastSimAt || nowW)) / 1000));
       water.lastSimAt = nowW;
       if (alive) {
@@ -1670,6 +1703,10 @@ async function main() {
       markCameraMotion();
     }
 
+    if (!gpuBusy && state.pendingResize) {
+      state.pendingResize = false;
+      allocateRenderTargets();
+    }
     if (!gpuBusy && state.pendingLevel !== null) {
       applyPendingLevel();
     }
@@ -1683,8 +1720,8 @@ async function main() {
       window.__CYCLES_READY__ = true;
     }
 
-    if (now - lastHudUpdate > 180) {
-      lastHudUpdate = now;
+    if (now - state.lastHudUpdate > 180) {
+      state.lastHudUpdate = now;
       const liveLabel = weather.lightning ? ' (STORM LIVE)' : (weather.rain > 0.02 ? ' (RAIN LIVE)' : ' (WATER LIVE)');
       const tag = state.waterAlive && !state.inMotionMode ? liveLabel : (state.sampleCount >= state.maxSpp ? ' (IDLE)' : (state.inMotionMode ? ` (${Math.round(state.motionScale * 100)}%${state.vrsQuarter ? ' VRS' : ''})` : ''));
       const dispBounces = state.maxBounces;

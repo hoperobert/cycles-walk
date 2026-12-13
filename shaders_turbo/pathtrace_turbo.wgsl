@@ -1766,10 +1766,14 @@ fn eval_volumetric_inscatter(
         }
     }
 
-    // 2. Ambient fog light (sky + every lit surface): one HG phase-sampled ray, radiance read from the
-    //    world-space radiance cache where it lands -> fog in shadow is softly lit instead of black.
-    if (!fast_motion || rand_f32(seed) < 0.5) {
-        let w_amb = select(1.0, 2.0, fast_motion);
+    // 2. Ambient fog light (sky + lit surfaces):
+    //    During fast real-time motion, use zero-noise analytical sky+ground ambient (0 extra rays, zero fog speckle!);
+    //    when settling/still, trace exact HG phase-sampled ray querying world radiance cache!
+    if (fast_motion) {
+        let sky_up = eval_nishita_sky(vec3<f32>(0.0, 0.75, 0.0), false);
+        let l_amb = (sky_up * 0.42 + vec3<f32>(0.04)) * exp(-fog_tau(p_v, vec3<f32>(0.0, 1.0, 0.0), wu.fog_domain, vol_density));
+        vol += min(albedo * l_amb * (rho_v * t_cam * t_seg), vec3<f32>(3.0));
+    } else {
         let wi = sample_hg(rd, g, rand_f32(seed), rand_f32(seed));
         let ah = trace_scene(p_v, wi, 1e20);
         var l_in = vec3<f32>(0.0);
@@ -1785,7 +1789,7 @@ fn eval_volumetric_inscatter(
             }
             l_in *= exp(-fog_tau(p_v, wi, ah.t, vol_density));
         }
-        vol += min(albedo * l_in * (rho_v * t_cam * t_seg), vec3<f32>(4.0)) * w_amb;
+        vol += min(albedo * l_in * (rho_v * t_cam * t_seg), vec3<f32>(4.0));
     }
 
     // 3. Kulla & Fajardo (2012) Equiangular halo for the dominant point light / fire
@@ -1990,12 +1994,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Per-Pixel Selective Accumulation: gbuf.w = bit0 demod | bit1 touched-live-water | bits8.. per-pixel sample count.
     // Pixels whose light path touched animating water keep a short rolling window; every other pixel keeps
     // converging with its own exact 1/N weight -> static walls stay clean while only the water stays alive.
-    let water_dyn = (u32(max(u.pad_u0, 0.0) + 0.5) & 8u) != 0u;
+    let mode_bits = u32(max(u.pad_u0, 0.0) + 0.5);
+    let water_dyn = (mode_bits & 8u) != 0u;
+    let ping_pong = (mode_bits & 16u) != 0u; // True while SVGF ping-pongs gBufs[0/1] -> NEVER read stale 2-frame-old gbuf!
     let rain_live = wu.rain_intensity > 0.02 || wu.lightning_flash > 0.01;
-    let g_prev_w = gbuf[px_idx].w;
-    let n_acc = select(0u, g_prev_w >> 8u, u.sample_count > spp);
+    let g_prev_w = select(gbuf[px_idx].w, 0u, ping_pong);
+    let n_acc = select(select(0u, g_prev_w >> 8u, u.sample_count > spp), prev_n, ping_pong);
     let px_dyn = (g_prev_w & 2u) != 0u;
-    let allow_skip = !(water_dyn && (px_dyn || rain_live));
+    let allow_skip = !ping_pong && !(water_dyn && (px_dyn || rain_live));
 
     // Deterministic Sky Early-Skip: pure sky pixels converge after 4 AA samples (saves 30-40% rays in open worlds!)
     if (allow_skip && u.adaptive_threshold > 0.0 && n_acc >= 4u && u.aperture_radius <= 1e-5) {
@@ -2028,7 +2034,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let px_h6 = pcg_hash(px_h5 ^ 0x165667B1u);
     let px_h7 = pcg_hash(px_h6 ^ 0x94D049BBu);
     let px_h8 = pcg_hash(px_h7 ^ 0xBF58476Du);
-    let mode_bits = u32(max(u.pad_u0, 0.0) + 0.5);
     let gi_cache_on = (mode_bits & 1u) == 0u;
     let cb_motion = (mode_bits & 2u) != 0u;
     let vol_density = max(u.pad_u1, 0.0);
@@ -2277,15 +2282,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                         }
                     }
                 } else if (bounce == 1u) {
-                    // Crimson Desert / BlackSpace Radiance-Cache-First Hybrid:
-                    // During motion (92% cache hit -> locked 60 FPS on mobile!), early settle, or live rain,
-                    // query the world-space GI cache on bounce-1 paths (skipping tight contact-AO creases!),
-                    // while remaining rays continuously train the live GI cache!
-                    let fast_gi = cb_motion || u.sample_count <= 4u || (first_glossy != 0u && u.sample_count <= 12u) || (water_dyn && rain_live);
-                    let min_cache_d = select(0.70, 0.50, cb_motion);
-                    let p_cache_b1 = select(0.85, 0.92, cb_motion);
-                    if (fast_gi && !prev_was_specular && hit.t >= min_cache_d && rand_f32(&seed) < p_cache_b1) {
-                        let cq = cache_lookup_jittered(hit.pos, hit.ng, select(20u, 10u, cb_motion), &seed);
+                    // Flicker-Free Radiance-Cache-First Hybrid:
+                    // Identical threshold & probability across moving and early settle (SPP 1..6), then smoothly
+                    // anneals from 0.90 -> 0.0 across SPP 6..18 so moving -> still has ZERO brightness jump!
+                    let anneal_b1 = clamp(1.0 - max(f32(u.sample_count) - 6.0, 0.0) / 12.0, 0.0, 1.0);
+                    let fast_gi = cb_motion || (anneal_b1 > 0.01) || (water_dyn && rain_live);
+                    let p_cache_b1 = select(0.90 * anneal_b1, 0.90, cb_motion || (water_dyn && rain_live));
+                    if (fast_gi && !prev_was_specular && hit.t >= 0.60 && rand_f32(&seed) < p_cache_b1) {
+                        let cq = cache_lookup_jittered(hit.pos, hit.ng, 12u, &seed);
                         if (cq.found) {
                             rad += throughput * cq.rad;
                             if (guide_recording) { guide_rad += guide_tp * cq.rad; }
@@ -2347,6 +2351,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 ro = hit.pos + hit.ng * (EPS * 2.5);
                 prev_was_specular = mat.coat_roughness < 0.08;
             } else {
+                // Exact Blender Principled BSDF v2 clearcoat energy conservation on base layer
+                let base_coat_att = select(1.0, (1.0 - coat_w * fresnel_dielectric_cos(wo_local.z, max(mat.coat_ior, 1.01))) / max(1.0 - p_coat, 1e-4), coat_w > 0.001);
                 let r_rem = (rnd_lobe - p_coat) / max(1.0 - p_coat, 1e-5);
                 if (r_rem < metallic) {
                     let h_loc = sample_ggx_vndf(wo_local, alpha, u1, u2);
@@ -2355,7 +2361,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     let F_m = fresnel_f82_tint(max(dot(wo_local, h_loc), 1e-5), surf.base_color, min(mat.specular_tint, vec3<f32>(1.0)));
                     let G_ratio = g2_ggx(wo_local.z, wi_loc.z, alpha) / max(g1_ggx(wo_local.z, alpha), 1e-5);
                     let ms_m = ggx_multi_scatter_comp(wo_local.z, alpha, surf.base_color);
-                    bsdf_w = F_m * G_ratio * ms_m;
+                    bsdf_w = F_m * G_ratio * ms_m * base_coat_att;
                     rd = normalize(onb * wi_loc);
                     ro = hit.pos + hit.ng * (EPS * 2.5);
                     prev_was_specular = surf.roughness < 0.08;
@@ -2386,19 +2392,20 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                         if (rand_f32(&seed) < p_refl) {
                             rd = normalize(reflect(-wo, h_world));
                             ro = hit.pos + hit.ng * (EPS * 2.5);
-                            bsdf_w *= F_col / p_refl;
+                            bsdf_w *= (F_col / p_refl) * base_coat_att;
                         } else {
                             let refr = refract(-wo, h_world, eta_rel);
                             if (dot(refr, refr) < 1e-6) {
                                 rd = normalize(reflect(-wo, h_world));
                                 ro = hit.pos + hit.ng * (EPS * 2.5);
+                                bsdf_w *= base_coat_att;
                             } else {
                                 rd = normalize(refr);
                                 ro = hit.pos - hit.ng * (EPS * 2.5);
                                 if (mat.proc_type == 10u) {
                                     // Crossing the water surface: absorption is now handled physically by
                                     // Beer-Lambert along the path inside the medium (no per-interface tint)
-                                    bsdf_w *= (vec3<f32>(1.0) - F_col) / max(1.0 - p_refl, 1e-5);
+                                    bsdf_w *= ((vec3<f32>(1.0) - F_col) / max(1.0 - p_refl, 1e-5)) * base_coat_att;
                                     if (hit.front_face) {
                                         in_water = true;
                                         water_y = hit.pos.y;
@@ -2407,7 +2414,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                                         in_water = false;
                                     }
                                 } else {
-                                    bsdf_w *= sqrt(surf.base_color) * (vec3<f32>(1.0) - F_col) / max(1.0 - p_refl, 1e-5);
+                                    bsdf_w *= (sqrt(surf.base_color) * (vec3<f32>(1.0) - F_col) / max(1.0 - p_refl, 1e-5)) * base_coat_att;
                                 }
                             }
                         }
@@ -2430,7 +2437,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                             }
                             let G_ratio = g2_ggx(wo_local.z, wi_loc.z, alpha) / max(g1_ggx(wo_local.z, alpha), 1e-5);
                             let ms_d = ggx_multi_scatter_comp(wo_local.z, alpha, vec3<f32>(f0_d) * mat.specular_tint);
-                            bsdf_w = (F_d * G_ratio * ms_d) / p_spec;
+                            bsdf_w = ((F_d * G_ratio * ms_d) / p_spec) * base_coat_att;
                             var next_d = normalize(onb * wi_loc);
                             if (dot(next_d, hit.ng) <= 0.005) { next_d = normalize(next_d - hit.ng * (dot(next_d, hit.ng) - 0.02)); }
                             rd = next_d;
@@ -2466,7 +2473,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                             let h = normalize(wo + wi);
                             let F_d = fresnel_dielectric_cos(max(dot(wo, h), 1e-5), eff_ior);
                             let sheen_f = select(0.0, pow(1.0 - max(wo_local.z, 0.0), 5.0) * mat.sheen_weight * 0.65, mat.sheen_weight > 0.001);
-                            bsdf_w = (surf.base_color * (1.0 - F_d) + vec3<f32>(sheen_f)) * (imp_ratio / max(1.0 - p_spec, 1e-5));
+                            bsdf_w = (surf.base_color * (1.0 - F_d) + vec3<f32>(sheen_f)) * (imp_ratio * base_coat_att / max(1.0 - p_spec, 1e-5));
                             rd = wi;
                             ro = hit.pos + hit.ng * (EPS * 2.5);
                             prev_was_specular = false;
@@ -2496,9 +2503,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     guide_rad = vec3<f32>(0.0);
                 }
             }
-
-            // BlackSpace Mobile-60FPS early termination on diffuse motion bounce 1 (when cache missed on fresh voxel)
-            if (cb_motion && bounce >= 2u && !prev_was_specular && !cache_recording) { break; }
 
             // Aggressive Russian Roulette on diffuse paths (bounce >= 2), deeper on specular/glass (bounce >= 4)
             if ((bounce >= 2u && !prev_was_specular) || bounce >= 4u) {
@@ -2548,24 +2552,35 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let prev = accum_buf[px_idx];
         let w = f32(spp) / f32(n_new);
         accum_buf[px_idx] = vec4<f32>(mix(prev.rgb, sample_radiance, w), mix(prev.a, sample_l2, w));
-        let pg = gbuf[px_idx];
-        let new_w = (pg.w & first_demod & 1u) | select(0u, 2u, touched_water) | first_glossy | (min(n_new, 0xFFFFFFu) << 8u);
-        if (u.sample_count <= 4u * spp) {
-            let pa4 = unpack4x8unorm(pg.x);
-            let pxy = unpack2x16float(pg.y);
-            let pzd = unpack2x16float(pg.z);
-            let na = mix(pa4.rgb, first_albedo, 0.25);
-            let nr = mix(pa4.a, first_refl_enc, 0.25);
-            let nn = normalize(mix(vec3<f32>(pxy.x, pxy.y, pzd.x), first_normal, 0.25));
-            let nd = mix(pzd.y, first_depth, 0.25);
+        let new_w = first_demod | select(0u, 2u, touched_water) | first_glossy | (min(n_new, 0xFFFFFFu) << 8u);
+        if (ping_pong) {
+            // While SVGF ping-pongs gBufs[0/1], ALWAYS write fresh exact G-buffer (never mix against stale 2-frame-old slot!)
             gbuf[px_idx] = vec4<u32>(
-                pack4x8unorm(vec4<f32>(na, nr)),
-                pack2x16float(vec2<f32>(nn.x, nn.y)),
-                pack2x16float(vec2<f32>(nn.z, nd)),
+                pack4x8unorm(vec4<f32>(first_albedo, first_refl_enc)),
+                pack2x16float(vec2<f32>(first_normal.x, first_normal.y)),
+                pack2x16float(vec2<f32>(first_normal.z, first_depth)),
                 new_w,
             );
         } else {
-            gbuf[px_idx].w = new_w;
+            let pg = gbuf[px_idx];
+            let merged_w = (pg.w & first_demod & 1u) | select(0u, 2u, touched_water) | first_glossy | (min(n_new, 0xFFFFFFu) << 8u);
+            if (u.sample_count <= 4u * spp) {
+                let pa4 = unpack4x8unorm(pg.x);
+                let pxy = unpack2x16float(pg.y);
+                let pzd = unpack2x16float(pg.z);
+                let na = mix(pa4.rgb, first_albedo, 0.25);
+                let nr = mix(pa4.a, first_refl_enc, 0.25);
+                let nn = normalize(mix(vec3<f32>(pxy.x, pxy.y, pzd.x), first_normal, 0.25));
+                let nd = mix(pzd.y, first_depth, 0.25);
+                gbuf[px_idx] = vec4<u32>(
+                    pack4x8unorm(vec4<f32>(na, nr)),
+                    pack2x16float(vec2<f32>(nn.x, nn.y)),
+                    pack2x16float(vec2<f32>(nn.z, nd)),
+                    merged_w,
+                );
+            } else {
+                gbuf[px_idx].w = merged_w;
+            }
         }
     }
 }
