@@ -61,7 +61,7 @@ fn unpack_hdr(p: vec2<u32>) -> vec4<f32> {
 }
 
 fn safe_albedo(a: vec3<f32>) -> vec3<f32> {
-    return max(a, vec3<f32>(0.05));
+    return max(a, vec3<f32>(0.075));
 }
 
 fn to_reinhard(c: vec3<f32>) -> vec3<f32> {
@@ -86,7 +86,8 @@ fn load_into_shared_f32(slot: u32, idx: u32) {
     // (gbuf.w bits 8..) -> freshly re-converging pixels get stronger filtering while converged ones stay razor sharp.
     let px_n = f32(g.w >> 8u);
     var eff_spp = select(select(max(f32(params.sample_count), 1.0), clamp(px_n, 1.0, 512.0), px_n >= 1.0), clamp(src.a, 1.0, 512.0), params.use_temporal_len != 0u);
-    if (params.is_motion != 0u) { eff_spp = min(eff_spp, 9.0); }
+    // Respect real converged temporal history up to 16 SPP during motion -> moving looks AS SHARP as settled!
+    if (params.is_motion != 0u) { eff_spp = min(eff_spp, 16.0); }
     var v = src.rgb;
     if (is_d) { v = v / safe_albedo(alb); }
     else if (is_g) { v = to_reinhard(v); }
@@ -122,7 +123,7 @@ fn edge_weight_sh(c_n: vec3<f32>, c_a: vec3<f32>, c_d: f32, c_demod: f32, c_glos
     var w_a = 1.0;
     if (c_demod < 0.5) {
         let a_diff = c_a - sh_a[s_slot];
-        w_a = exp(-dot(a_diff, a_diff) / (2.0 * 0.16 * 0.16));
+        w_a = exp(-dot(a_diff, a_diff) / (2.0 * 0.10 * 0.10));
     }
     let l_diff = abs(c_l - log2(luma(sh_v[s_slot]) + 0.05));
     let w_l = exp(-(l_diff * l_diff) / (2.0 * sigma_c * sigma_c));
@@ -170,10 +171,10 @@ fn pass_h(
     let c_demod = c_dm.y;
     let spp_f = max(c_dm.z, 1.0);
     let c_glossy = c_dm.w;
-    // Gentler settle curve on glossy reflections (28 SPP vs 14 SPP diffuse) -> kills mid-distance grazing marble sparkle!
-    let t_settle = clamp((spp_f - 1.0) / select(14.0, 28.0, c_glossy > 0.5), 0.0, 1.0);
-    // Multi-scale Crimson-Desert / À-Trous kernel: wide +-8px on low-SPP diffuse irradiance, tight +-4px on glossy/settled!
-    let use_wide = c_demod > 0.5 && spp_f < 18.0;
+    // Gentler settle curve on glossy reflections (18 SPP vs 14 SPP diffuse) + tight +-4px once converged!
+    let t_settle = clamp((spp_f - 1.0) / select(14.0, 18.0, c_glossy > 0.5), 0.0, 1.0);
+    // Multi-scale kernel: wide +-8px ONLY on low-SPP (<12) diffuse irradiance; tight +-4px on glossy & converged motion!
+    let use_wide = c_demod > 0.5 && spp_f < 12.0;
     let offs_w = array<i32, 9>(-8, -5, -3, -1, 0, 1, 3, 5, 8);
     let offs_t = array<i32, 9>(-4, -3, -2, -1, 0, 1, 2, 3, 4);
     let kw_wide = array<f32, 9>(0.07, 0.11, 0.14, 0.17, 0.18, 0.17, 0.14, 0.11, 0.07);
@@ -257,7 +258,7 @@ fn pass_h(
     // SVGF Variance-Guided Edge-Stopping sigma_c:
     //   - Tight (~0.66 stops) on clean sun-vs-shadow step edges -> RAZOR-SHARP shadows!
     //   - Automatically widens in noisy dark interiors (Backrooms/Cyberpunk) -> ZERO salt-and-pepper grain!
-    let sigma_c = select(select(1.4 / sqrt(spp_f) + 0.14, 1.85 / pow(spp_f, 0.45) + 0.18, c_glossy > 0.5), 1.45 / pow(spp_f, 0.45) + 0.16 + var_boost, c_demod > 0.5);
+    let sigma_c = select(select(1.1 / sqrt(spp_f) + 0.10, 1.05 / pow(spp_f, 0.45) + 0.11, c_glossy > 0.5), 1.40 / pow(spp_f, 0.45) + 0.15 + var_boost, c_demod > 0.5);
     let sigma_d = max(0.08 * c_d, 0.06);
     let center_l = log2(luma(guide_val) + 0.05);
 
@@ -310,8 +311,8 @@ fn pass_v(
     let c_demod = c_dm.y;
     let spp_f = max(c_dm.z, 1.0);
     let c_glossy = c_dm.w;
-    let t_settle = clamp((spp_f - 1.0) / select(14.0, 28.0, c_glossy > 0.5), 0.0, 1.0);
-    let use_wide = c_demod > 0.5 && spp_f < 18.0;
+    let t_settle = clamp((spp_f - 1.0) / select(14.0, 18.0, c_glossy > 0.5), 0.0, 1.0);
+    let use_wide = c_demod > 0.5 && spp_f < 12.0;
     let offs_w = array<i32, 9>(-8, -5, -3, -1, 0, 1, 3, 5, 8);
     let offs_t = array<i32, 9>(-4, -3, -2, -1, 0, 1, 2, 3, 4);
     let kw_wide = array<f32, 9>(0.07, 0.11, 0.14, 0.17, 0.18, 0.17, 0.14, 0.11, 0.07);
@@ -348,7 +349,7 @@ fn pass_v(
         }
     }
 
-    let sigma_c = select(select(1.4 / sqrt(spp_f) + 0.14, 1.85 / pow(spp_f, 0.45) + 0.18, c_glossy > 0.5), 1.45 / pow(spp_f, 0.45) + 0.16 + v_boost, c_demod > 0.5);
+    let sigma_c = select(select(1.1 / sqrt(spp_f) + 0.10, 1.05 / pow(spp_f, 0.45) + 0.11, c_glossy > 0.5), 1.40 / pow(spp_f, 0.45) + 0.15 + v_boost, c_demod > 0.5);
     let sigma_d = max(0.08 * c_d, 0.06);
     let center_l = log2(luma(center_val) + 0.05);
 
@@ -429,8 +430,9 @@ fn pass_atrous_h(
     let c_glossy = c_dm.w;
     let is_d = c_demod > 0.5;
     let is_g = c_glossy > 0.5;
-    let max_spp_c2 = select(22.0, 28.0, is_g);
-    let c2_fade = clamp((max_spp_c2 - spp_f) / 10.0, 0.0, 1.0);
+    // Cascade 2 (+-12px) runs on low-SPP demodulated diffuse ONLY (and ultra-low <4.5 SPP glossy) -> NEVER frosts mirror puddles!
+    let max_spp_c2 = select(20.0, 4.5, is_g);
+    let c2_fade = clamp((max_spp_c2 - spp_f) / select(10.0, 3.5, is_g), 0.0, 1.0);
     if ((!is_d && !is_g) || c2_fade <= 0.001) {
         dst_f16[row_off + gid.x] = pack_hdr(center_v, spp_f);
         return;
@@ -439,7 +441,7 @@ fn pass_atrous_h(
     let c_a = sh_a[c_slot];
     let c_d = c_dm.x;
     let c_l = log2(luma(center_v) + 0.05);
-    let sigma_c = select(1.45 / pow(spp_f, 0.45) + 0.14, 1.15 / pow(spp_f, 0.45) + 0.14, is_d);
+    let sigma_c = select(0.95 / pow(spp_f, 0.45) + 0.10, 1.15 / pow(spp_f, 0.45) + 0.14, is_d);
     let sigma_d = max(0.075 * c_d, 0.055);
 
     let offs = array<i32, 7>(-12, -7, -3, 0, 3, 7, 12);
@@ -489,12 +491,13 @@ fn pass_atrous_v(
     let c_glossy = c_dm.w;
     let is_d = c_demod > 0.5;
     let is_g = c_glossy > 0.5;
-    let max_spp_c2 = select(22.0, 28.0, is_g);
-    let c2_fade = clamp((max_spp_c2 - spp_f) / 10.0, 0.0, 1.0);
+    // Cascade 2 (+-12px) runs on low-SPP demodulated diffuse ONLY (and ultra-low <4.5 SPP glossy) -> NEVER frosts mirror puddles!
+    let max_spp_c2 = select(20.0, 4.5, is_g);
+    let c2_fade = clamp((max_spp_c2 - spp_f) / select(10.0, 3.5, is_g), 0.0, 1.0);
     var out_c = center_v;
     if ((is_d || is_g) && c2_fade > 0.001) {
         let c_l = log2(luma(center_v) + 0.05);
-        let sigma_c = select(1.45 / pow(spp_f, 0.45) + 0.14, 1.15 / pow(spp_f, 0.45) + 0.14, is_d);
+        let sigma_c = select(0.95 / pow(spp_f, 0.45) + 0.10, 1.15 / pow(spp_f, 0.45) + 0.14, is_d);
         let sigma_d = max(0.075 * c_d, 0.055);
 
         let offs = array<i32, 7>(-12, -7, -3, 0, 3, 7, 12);

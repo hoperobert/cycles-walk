@@ -65,7 +65,7 @@ fn unpack_g(g: vec4<u32>) -> GSample {
 }
 
 fn safe_alb(a: vec3<f32>) -> vec3<f32> {
-    return max(a, vec3<f32>(0.05));
+    return max(a, vec3<f32>(0.075));
 }
 
 fn luma_t(c: vec3<f32>) -> f32 {
@@ -174,9 +174,10 @@ fn main(
                 m2 += nv * nv;
                 stat_cnt += 1.0;
 
-                // Tight distance-weighted Gaussian falloff preserves crisp shadow edges on checkerboard & disocclusion fill
-                let dist_w = exp(-f32(dx * dx + dy * dy) * 0.85);
-                let w_alb = select(exp(-alb_d2 / (2.0 * 0.14 * 0.14)), 1.0, cg.demod != 0u);
+                // Tight distance-weighted Gaussian falloff (extra-tight on glossy/emissive to prevent any disocclusion smear!)
+                let dist_k = select(1.45, 0.85, cg.demod != 0u);
+                let dist_w = exp(-f32(dx * dx + dy * dy) * dist_k);
+                let w_alb = select(exp(-alb_d2 / (2.0 * 0.10 * 0.10)), 1.0, cg.demod != 0u);
                 let bw = dist_w * w_alb * pow12(ndot) * exp(-dd / max(0.06 * cg.depth, 0.06));
                 sp_sum += nv * bw;
                 sp_w += bw;
@@ -220,8 +221,11 @@ fn main(
             let fy = pv * f32(tu.prev_height) - 0.5;
             let x0 = i32(floor(fx));
             let y0 = i32(floor(fy));
-            let tx = fract(fx);
-            let ty = fract(fy);
+            let tx_raw = fract(fx);
+            let ty_raw = fract(fy);
+            // Hermite S-curve sharpened sub-pixel weights on non-demodulated glossy/emissive -> eliminates recursive bilinear blur!
+            let tx = select(tx_raw, tx_raw * tx_raw * (3.0 - 2.0 * tx_raw), cg.demod == 0u);
+            let ty = select(ty_raw, ty_raw * ty_raw * (3.0 - 2.0 * ty_raw), cg.demod == 0u);
 
             let bws = array<f32, 4>(
                 (1.0 - tx) * (1.0 - ty),
@@ -293,9 +297,9 @@ fn main(
         let max_hist = select(select(8.0, 14.0, cg.is_glossy), 24.0, cg.demod != 0u);
         if (hist_valid) {
             if (is_inactive_cb) {
-                // Reprojected inactive pixel keeps its clean history with subtle 10% fresh neighbor anchor!
+                // Reprojected inactive pixel keeps 100% pure crisp history on glossy/emissive (ZERO spatial blur bleed!)
                 out_len = clamp(prev_len, 1.0, max_hist);
-                out_sp = mix(hist_val, cur_val, 0.10);
+                out_sp = mix(hist_val, cur_val, select(0.0, 0.03, cg.demod != 0u));
             } else {
                 out_len = min(prev_len + 1.0, max_hist);
                 // History-guided anti-boil spike suppression: prevents isolated 1-SPP fireflies from injecting
@@ -305,7 +309,13 @@ fn main(
                     let max_cur = hist_val * 3.2 + vec3<f32>(0.35);
                     safe_cur = min(cur_val, max_cur);
                 }
-                let alpha = max(1.0 / out_len, select(select(0.15, 0.095, cg.is_glossy), 0.055, cg.demod != 0u));
+                // Direct emissive neon signs & sky have ZERO MC noise -> use crisp 0.90 current weight (razor-sharp while turning!)
+                let is_crisp_emit = (cg.demod == 0u && !cg.is_glossy) && (is_sky || luma_t(cur_val) > 1.5);
+                let alpha = select(
+                    max(1.0 / out_len, select(select(0.22, 0.11, cg.is_glossy), 0.055, cg.demod != 0u)),
+                    0.90,
+                    is_crisp_emit
+                );
                 out_sp = mix(hist_val, safe_cur, alpha);
             }
         } else {
@@ -320,7 +330,7 @@ fn main(
         if (hist_valid) {
             let w_prev = clamp(0.88 * (1.0 - (settle_n - 1.0) / 10.0), 0.0, 0.88);
             out_sp = mix(cur_val, hist_val, w_prev);
-            out_len = max(settle_n, mix(settle_n, min(prev_len, 9.0), w_prev));
+            out_len = max(settle_n, mix(settle_n, min(prev_len, 16.0), w_prev));
         } else {
             out_sp = select(cur_val, mix(cur_val, sp_sum / max(sp_w, 1e-5), 0.55), sp_w > 1e-4 && settle_n <= 2.0 && (cg.demod != 0u || cg.is_glossy));
             out_len = settle_n;

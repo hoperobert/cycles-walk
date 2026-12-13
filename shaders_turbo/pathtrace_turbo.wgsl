@@ -2357,16 +2357,14 @@ fn main(
         } else {
             let mat = materials[hit.mat_id];
             var surf = eval_procedural_surface(mat, hit.pos, hit.ns, 0u);
-            var wet_road = false;
             if (wu.wetness > 0.01) {
                 let wr = apply_weather_wetness(mat, surf, hit, true);
                 surf = wr.surf;
-                wet_road = (mat.proc_type == 18u && wr.wet_coat > 0.35);
             }
             alb = clamp(select(surf.base_color, mat.emission_color, mat.emission_strength > 0.0), vec3<f32>(0.0), vec3<f32>(1.0));
             nrm = select(hit.ng, surf.normal, dot(surf.normal, -rd) >= 0.02);
             dep = min(hit.t, 100.0);
-            let is_diff = mat.metallic < 0.4 && mat.transmission_weight < 0.4 && mat.emission_strength <= 0.0 && surf.roughness > 0.16 && !wet_road;
+            let is_diff = mat.metallic < 0.4 && mat.transmission_weight < 0.4 && mat.emission_strength <= 0.0 && surf.roughness > 0.16;
             dem = select(0u, 1u, is_diff);
             gls = select(0u, 4u, !is_diff && mat.transmission_weight < 0.4 && mat.emission_strength <= 0.0);
         }
@@ -2544,8 +2542,9 @@ fn main(
                 first_albedo = clamp(select(surf.base_color, mat.emission_color, mat.emission_strength > 0.0), vec3<f32>(0.0), vec3<f32>(1.0));
                 first_normal = surf.normal;
                 first_depth = min(hit.t, 100.0);
-                // Safe to albedo-demodulate ONLY on diffuse architectural surfaces (NEVER chrome, glass, water, emissives, or mirror wet road!)
-                let is_diff = mat.metallic < 0.4 && mat.transmission_weight < 0.4 && mat.emission_strength <= 0.0 && surf.roughness > 0.16 && !(mat.proc_type == 18u && mat.coat_weight > 0.35);
+                // Safe to albedo-demodulate on diffuse walls, floors & damp painted asphalt (keeps yellow lines & crosswalk razor-sharp during turns!)
+                // Mirror puddles (roughness <= 0.16), chrome, marble, glass & emissives stay non-demodulated!
+                let is_diff = mat.metallic < 0.4 && mat.transmission_weight < 0.4 && mat.emission_strength <= 0.0 && surf.roughness > 0.16;
                 first_demod = select(0u, 1u, is_diff);
                 first_glossy = select(0u, 4u, !is_diff && mat.transmission_weight < 0.4 && mat.emission_strength <= 0.0);
             }

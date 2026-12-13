@@ -4,7 +4,7 @@
 // paired with Online GPU vMF Path Guiding, World-Space GI Cache, Sobol-Burley QMC,
 // Multiscatter GGX, packed f16/u8 G-Buffer & HDR buffers, 2-pass separable denoiser, & FidelityFX CAS!
 
-import { TURBO_EXTRA_LEVELS, TurboExtraWorldController } from './scenes_turbo.js?v=18';
+import { TURBO_EXTRA_LEVELS, TurboExtraWorldController } from './scenes_turbo.js?v=19';
 
 const VIEW_NAMES = [
   'AgX (Blender 5.3)',
@@ -258,7 +258,7 @@ async function main() {
 
   // 3. Compile TURBO WGSL shaders (PathTrace + SVGF Temporal Reprojection + On-Chip SRAM Denoise + OCIO Display)
   setStatus('Compiling Turbo SVGF-RT + vMF + f16 WGSL pipelines...');
-  const SHADER_VER = 'v=18';
+  const SHADER_VER = 'v=19';
   const [ptWgsl, tmpWgsl, dnWgsl, dispWgsl, waterWgsl, cloudWgsl] = await Promise.all([
     loadText(`../shaders_turbo/pathtrace_turbo.wgsl?${SHADER_VER}`),
     loadText(`../shaders_turbo/temporal_turbo.wgsl?${SHADER_VER}`),
@@ -1316,8 +1316,8 @@ async function main() {
       if (justStartedMoving && !lastUsedTemporal && state.waterAlive) {
         state.temporalValid = false;
       }
-      // When SVGF Checkerboard is ON, stay at crisp high res (85-100%) instead of blurry 50-62% downscale!
-      const effScale = state.inMotionMode ? (state.autoFps ? state.motionScale : 1.0) : 1.0;
+      // With SVGF + SSPC-SWIZZLE ON, ALWAYS lock 100% native pixel resolution during motion (zero blurry upscale!)
+      const effScale = (state.inMotionMode && state.autoFps && !state.realTimeSvgf) ? state.motionScale : 1.0;
       rw = effScale < 0.99 ? Math.max(64, Math.floor(state.width * effScale) & ~1) : state.width;
       rh = effScale < 0.99 ? Math.max(64, Math.floor(state.height * effScale) & ~1) : state.height;
       // Cross-resolution SVGF preserves 100% of temporal history when scaling 70%/85% <-> 100% (ZERO settle flicker!)
@@ -1466,8 +1466,8 @@ async function main() {
       lastUsedTemporal = useTempForDenoise;
     }
 
-    // 2-cascade SVGF / NRD À-Trous denoiser (Cascade 2 matches internal 28-SPP glossy bypass -> ZERO cutoff pop!)
-    const useCascade2 = state.denoise && (state.inMotionMode || state.sampleCount <= 28 || weather.rain > 0.02 || weather.lightning);
+    // 2-cascade SVGF / NRD À-Trous denoiser (matches internal 20-SPP diffuse cutoff -> ZERO cutoff pop!)
+    const useCascade2 = state.denoise && (state.inMotionMode || state.sampleCount <= 20 || weather.rain > 0.02 || weather.lightning);
     dnScratch[0] = rw;
     dnScratch[1] = rh;
     dnScratch[2] = (state.sampleCount <= 1 && !useTempForDenoise) ? 2 : 1;
@@ -1485,9 +1485,9 @@ async function main() {
     dispF32[4] = state.exposure;
     dispF32[5] = state.gamma;
     dispF32[6] = state.bloom;
-    // Smooth CAS ramp across motion -> settle (0.30 -> 0.18 over 12 SPP, ZERO 1-frame sharpness pop!)
-    const casT = state.inMotionMode ? 0.0 : Math.min(1.0, state.sampleCount / 12.0);
-    dispF32[7] = state.viewTransform === 4 ? 0.0 : (0.30 - 0.12 * casT);
+    // Consistent perceptual FidelityFX CAS across moving & settled (0.26 -> 0.22, ZERO sharpness pop on release!)
+    const casT = state.inMotionMode ? 0.0 : Math.min(1.0, state.sampleCount / 10.0);
+    dispF32[7] = state.viewTransform === 4 ? 0.0 : (0.26 - 0.04 * casT);
     device.queue.writeBuffer(dispUniformBuf, 0, dispScratch);
 
     const enc = device.createCommandEncoder();
@@ -1652,7 +1652,7 @@ async function main() {
         const gpuMs = performance.now() - lastGpuSubmitTime;
         const targetMs = isTouch ? 15.8 : 14.5;
         const ladder = state.realTimeSvgf
-          ? [[0.78, true], [0.90, true], [1.00, true], [1.00, false]]
+          ? [[1.00, true], [1.00, false]]
           : [[0.50, false], [0.62, false], [0.72, false]];
         let idx = ladder.findIndex((v) => Math.abs(v[0] - state.motionScale) < 0.04 && v[1] === state.vrsQuarter);
         if (idx < 0) idx = ladder.length - 1;
