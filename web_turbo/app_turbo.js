@@ -4,7 +4,7 @@
 // paired with Online GPU vMF Path Guiding, World-Space GI Cache, Sobol-Burley QMC,
 // Multiscatter GGX, packed f16/u8 G-Buffer & HDR buffers, 2-pass separable denoiser, & FidelityFX CAS!
 
-import { TURBO_EXTRA_LEVELS, TurboExtraWorldController } from './scenes_turbo.js?v=15';
+import { TURBO_EXTRA_LEVELS, TurboExtraWorldController } from './scenes_turbo.js?v=17';
 
 const VIEW_NAMES = [
   'AgX (Blender 5.3)',
@@ -258,7 +258,7 @@ async function main() {
 
   // 3. Compile TURBO WGSL shaders (PathTrace + SVGF Temporal Reprojection + On-Chip SRAM Denoise + OCIO Display)
   setStatus('Compiling Turbo SVGF-RT + vMF + f16 WGSL pipelines...');
-  const SHADER_VER = 'v=15';
+  const SHADER_VER = 'v=17';
   const [ptWgsl, tmpWgsl, dnWgsl, dispWgsl, waterWgsl, cloudWgsl] = await Promise.all([
     loadText(`../shaders_turbo/pathtrace_turbo.wgsl?${SHADER_VER}`),
     loadText(`../shaders_turbo/temporal_turbo.wgsl?${SHADER_VER}`),
@@ -1342,10 +1342,10 @@ async function main() {
       } else if (state.inMotionMode || justSettled) {
         spp = 1;
       } else if (state.waterAlive) {
-        spp = (state.sampleCount >= 4 && state.sampleCount < 20 && lastGpuFrameMs < 24) ? 2 : 1;
+        spp = (state.sampleCount >= 3 && state.sampleCount < 16 && lastGpuFrameMs < 24) ? 2 : 1;
       } else if (state.sampleCount >= 24 && lastGpuFrameMs < 28) {
         spp = Math.min(isTouch ? 2 : 4, Math.max(1, state.maxSpp - state.sampleCount));
-      } else if (state.sampleCount >= 6 && lastGpuFrameMs < 26) {
+      } else if (state.sampleCount >= 4 && lastGpuFrameMs < 26) {
         spp = Math.min(2, Math.max(1, state.maxSpp - state.sampleCount));
       } else {
         spp = 1;
@@ -1400,10 +1400,10 @@ async function main() {
           runTemporal = true; temporalMode = 0; useTempForDenoise = true;
         } else if (state.inMotionMode) {
           runTemporal = true; temporalMode = 1; useTempForDenoise = true;
-        } else if (state.sampleCount <= 14) {
+        } else if (state.sampleCount <= 10) {
           runTemporal = true; temporalMode = 2; useTempForDenoise = true;
-        } else if (state.sampleCount <= 18 || state.sampleCount >= state.maxSpp) {
-          // Keep histBuf seeded both at SPP 18 AND at final converged IDLE frame so re-entering motion never flashes stale history!
+        } else if (state.sampleCount <= 13 || state.sampleCount >= state.maxSpp) {
+          // Keep histBuf seeded both at SPP 13 AND at final converged IDLE frame so re-entering motion never flashes stale history!
           runTemporal = true; temporalMode = 0; useTempForDenoise = false;
         } else {
           runTemporal = false; useTempForDenoise = false;
@@ -1532,8 +1532,9 @@ async function main() {
     const wgY = Math.ceil(rh / 8);
 
     if (traceRays) {
-      // Quarter-Res 16-step Volumetric Cloud Pass (runs on move/change, or every 4th frame during live rain -> 0.00ms when still!)
-      const rainCloudTick = (weather.rain > 0.02 || weather.lightning) && ((state.frameIndex & 3) === 0);
+      // Quarter-Res Volumetric Cloud Pass (runs on move/change, every 8th frame in night rain, 4th in day rain -> 0.00ms when still!)
+      const cloudTickMask = state.skyStrength <= 0.20 ? 7 : 3;
+      const rainCloudTick = (weather.rain > 0.02 || weather.lightning) && ((state.frameIndex & cloudTickMask) === 0);
       if (weather.cloudsDirty || state.inMotionMode || weather.lightningFlash > 0.005 || rainCloudTick) {
         const pc = enc.beginComputePass();
         pc.setPipeline(cloudPipeline);
@@ -1573,17 +1574,17 @@ async function main() {
       pv.end();
 
       if (useCascade2) {
-        // Cascade 2: +-12px À-Trous Wavelet Pyramid -> ZERO visible grain at 1 SPP on mobile & desktop!
+        // Cascade 2: On-Chip Workgroup-SRAM +-12px À-Trous Wavelet (64x1 -> 1x64 strips, 5.1x less VRAM bandwidth!)
         const pah = enc.beginComputePass();
         pah.setPipeline(dnAtrousHPipeline);
         pah.setBindGroup(0, dnAtrousHBGs[slot]);
-        pah.dispatchWorkgroups(wgX, wgY, 1);
+        pah.dispatchWorkgroups(Math.ceil(rw / 64), rh, 1);
         pah.end();
 
         const pav = enc.beginComputePass();
         pav.setPipeline(dnAtrousVPipeline);
         pav.setBindGroup(0, dnAtrousVBGs[slot]);
-        pav.dispatchWorkgroups(wgX, wgY, 1);
+        pav.dispatchWorkgroups(rw, Math.ceil(rh / 64), 1);
         pav.end();
       }
     } else {

@@ -25,11 +25,25 @@ struct DenoiseParams {
 @group(0) @binding(3) var<storage, read_write> dst_f16: array<vec2<u32>>;
 @group(0) @binding(4) var<storage, read> src_f16: array<vec2<u32>>;
 
-// On-chip GPU Shared SRAM (~5.1 KB per 64-thread strip with +-8px halo — well within WebGPU 16 KB minimum!)
-var<workgroup> sh_v: array<vec3<f32>, 80>;  // radiance, demodulated diffuse lighting, or Reinhard-compressed glossy
-var<workgroup> sh_n: array<vec3<f32>, 80>;  // surface normal
-var<workgroup> sh_a: array<vec3<f32>, 80>;  // surface albedo
-var<workgroup> sh_dm: array<vec4<f32>, 80>; // (depth, demod_flag, eff_spp, is_glossy)
+// On-chip GPU Shared SRAM (~5.6 KB per 64-thread strip with +-12px halo — fits BOTH Cascade 1 & Cascade 2 in 34% of 16KB!)
+var<workgroup> sh_v: array<vec3<f32>, 88>;  // radiance, demodulated diffuse lighting, or Reinhard-compressed glossy
+var<workgroup> sh_n: array<vec3<f32>, 88>;  // surface normal
+var<workgroup> sh_a: array<vec3<f32>, 88>;  // surface albedo
+var<workgroup> sh_dm: array<vec4<f32>, 88>; // (depth, demod_flag, eff_spp, is_glossy)
+
+fn pow18(x: f32) -> f32 {
+    let x2 = x * x;
+    let x4 = x2 * x2;
+    let x8 = x4 * x4;
+    return x8 * x8 * x2;
+}
+
+fn pow20(x: f32) -> f32 {
+    let x2 = x * x;
+    let x4 = x2 * x2;
+    let x8 = x4 * x4;
+    return x8 * x8 * x4;
+}
 
 fn luma(c: vec3<f32>) -> f32 {
     return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
@@ -102,7 +116,7 @@ fn edge_weight_sh(c_n: vec3<f32>, c_a: vec3<f32>, c_d: f32, c_demod: f32, c_glos
         return 0.0;
     }
     let n_dot = max(dot(c_n, sh_n[s_slot]), 0.0);
-    let w_n = pow(n_dot, 18.0);
+    let w_n = pow18(n_dot);
     let d_diff = abs(c_d - s_dm.x);
     let w_d = exp(-(d_diff * d_diff) / (2.0 * sigma_d * sigma_d));
     var w_a = 1.0;
@@ -363,121 +377,144 @@ fn pass_v(
     dst_f16[gid.y * params.width + gid.x] = pack_hdr(out_c, spp_f);
 }
 
-// --- CASCADE 2 (SVGF / NRD Multi-Scale À-Trous Wavelet, +-12px footprint -> ZERO low-SPP blotches/grain!) ---
-fn eval_atrous_tap(
+// --- CASCADE 2 (On-Chip Workgroup-SRAM À-Trous Wavelet, +-12px footprint -> 5.1x LESS VRAM BANDWIDTH!) ---
+fn eval_atrous_tap_sh(
     c_n: vec3<f32>, c_a: vec3<f32>, c_d: f32, c_demod: f32, c_glossy: f32,
-    c_l: f32, idx: u32, sigma_c: f32, sigma_d: f32,
+    c_l: f32, s_slot: u32, sigma_c: f32, sigma_d: f32,
 ) -> vec4<f32> {
-    let g = gbuf[idx];
-    let is_d = select(0.0, 1.0, (g.w & 1u) != 0u);
-    let is_g = select(0.0, 1.0, (g.w & 4u) != 0u && (g.w & 1u) == 0u);
-    if (abs(c_demod - is_d) > 0.5 || abs(c_glossy - is_g) > 0.5) { return vec4<f32>(0.0); }
-    let nxy = unpack2x16float(g.y);
-    let nzd = unpack2x16float(g.z);
-    let s_n = vec3<f32>(nxy.x, nxy.y, nzd.x);
-    let n_dot = max(dot(c_n, s_n), 0.0);
-    let w_n = pow(n_dot, 20.0);
-    let d_diff = abs(c_d - nzd.y);
+    let s_dm = sh_dm[s_slot];
+    if (abs(c_demod - s_dm.y) > 0.5 || abs(c_glossy - s_dm.w) > 0.5) { return vec4<f32>(0.0); }
+    let n_dot = max(dot(c_n, sh_n[s_slot]), 0.0);
+    let w_n = pow20(n_dot);
+    let d_diff = abs(c_d - s_dm.x);
     let w_d = exp(-(d_diff * d_diff) / (2.0 * sigma_d * sigma_d));
     var w_a = 1.0;
     if (c_demod < 0.5) {
-        let a_diff = c_a - unpack4x8unorm(g.x).rgb;
+        let a_diff = c_a - sh_a[s_slot];
         w_a = exp(-dot(a_diff, a_diff) / (2.0 * 0.14 * 0.14));
     }
-    let v = unpack_hdr(src_f16[idx]).rgb;
+    let v = sh_v[s_slot];
     let l_diff = abs(c_l - log2(luma(v) + 0.05));
     let w_l = exp(-(l_diff * l_diff) / (2.0 * sigma_c * sigma_c));
     return vec4<f32>(v, w_n * w_d * w_a * w_l);
 }
 
-@compute @workgroup_size(8, 8, 1)
-fn pass_atrous_h(@builtin(global_invocation_id) gid: vec3<u32>) {
+@compute @workgroup_size(64, 1, 1)
+fn pass_atrous_h(
+    @builtin(workgroup_id) wg_id: vec3<u32>,
+    @builtin(local_invocation_id) lid_v: vec3<u32>,
+    @builtin(global_invocation_id) gid: vec3<u32>,
+) {
+    let w_i = i32(params.width);
+    let row_y = min(gid.y, params.height - 1u);
+    let row_off = row_y * params.width;
+    let base_x = i32(wg_id.x * 64u) - 12;
+    let lid = lid_v.x;
+
+    // Cooperative load: 64 threads load 88 contiguous pixels ONCE into on-chip SRAM!
+    let sx0 = u32(clamp(base_x + i32(lid), 0, w_i - 1));
+    load_into_shared_f16(lid, row_off + sx0);
+    if (lid < 24u) {
+        let sx1 = u32(clamp(base_x + i32(lid + 64u), 0, w_i - 1));
+        load_into_shared_f16(lid + 64u, row_off + sx1);
+    }
+    workgroupBarrier();
+
     if (gid.x >= params.width || gid.y >= params.height) { return; }
-    let idx = gid.y * params.width + gid.x;
-    let v4 = unpack_hdr(src_f16[idx]);
-    let g = gbuf[idx];
-    let is_d = (g.w & 1u) != 0u;
-    let is_g = (g.w & 4u) != 0u && !is_d;
-    let spp_f = max(v4.a, 1.0);
+    let c_slot = lid + 12u;
+    let center_v = sh_v[c_slot];
+    let c_dm = sh_dm[c_slot];
+    let c_demod = c_dm.y;
+    let spp_f = max(c_dm.z, 1.0);
+    let c_glossy = c_dm.w;
+    let is_d = c_demod > 0.5;
+    let is_g = c_glossy > 0.5;
     let max_spp_c2 = select(22.0, 28.0, is_g);
     let c2_fade = clamp((max_spp_c2 - spp_f) / 10.0, 0.0, 1.0);
-    // Smooth linear fade-out of Cascade 2 across SPP 12..22 (18..28 glossy) -> ZERO binary cutoff pop!
     if ((!is_d && !is_g) || c2_fade <= 0.001) {
-        dst_f16[idx] = pack_hdr(v4.rgb, spp_f);
+        dst_f16[row_off + gid.x] = pack_hdr(center_v, spp_f);
         return;
     }
-    let c_a = unpack4x8unorm(g.x).rgb;
-    let nxy = unpack2x16float(g.y);
-    let nzd = unpack2x16float(g.z);
-    let c_n = vec3<f32>(nxy.x, nxy.y, nzd.x);
-    let c_d = nzd.y;
-    let c_demod = select(0.0, 1.0, is_d);
-    let c_glossy = select(0.0, 1.0, is_g);
-    let c_l = log2(luma(v4.rgb) + 0.05);
+    let c_n = sh_n[c_slot];
+    let c_a = sh_a[c_slot];
+    let c_d = c_dm.x;
+    let c_l = log2(luma(center_v) + 0.05);
     let sigma_c = select(1.45 / pow(spp_f, 0.45) + 0.14, 1.15 / pow(spp_f, 0.45) + 0.14, is_d);
     let sigma_d = max(0.075 * c_d, 0.055);
 
     let offs = array<i32, 7>(-12, -7, -3, 0, 3, 7, 12);
     let kws = array<f32, 7>(0.08, 0.14, 0.19, 0.22, 0.19, 0.14, 0.08);
-    let w_i = i32(params.width);
-    let row_off = gid.y * params.width;
-    var sum_c = v4.rgb * kws[3];
+    var sum_c = center_v * kws[3];
     var sum_w = kws[3];
     for (var k = 0; k < 7; k = k + 1) {
         if (k == 3) { continue; }
-        let sx = u32(clamp(i32(gid.x) + offs[k], 0, w_i - 1));
-        let tap = eval_atrous_tap(c_n, c_a, c_d, c_demod, c_glossy, c_l, row_off + sx, sigma_c, sigma_d);
+        let s_slot = u32(i32(c_slot) + offs[k]);
+        let tap = eval_atrous_tap_sh(c_n, c_a, c_d, c_demod, c_glossy, c_l, s_slot, sigma_c, sigma_d);
         let w = kws[k] * tap.w;
         sum_c += tap.rgb * w;
         sum_w += w;
     }
     let filt_h = sum_c / max(sum_w, 1e-5);
-    dst_f16[idx] = pack_hdr(mix(v4.rgb, filt_h, c2_fade), spp_f);
+    dst_f16[row_off + gid.x] = pack_hdr(mix(center_v, filt_h, c2_fade), spp_f);
 }
 
-@compute @workgroup_size(8, 8, 1)
-fn pass_atrous_v(@builtin(global_invocation_id) gid: vec3<u32>) {
+@compute @workgroup_size(1, 64, 1)
+fn pass_atrous_v(
+    @builtin(workgroup_id) wg_id: vec3<u32>,
+    @builtin(local_invocation_id) lid_v: vec3<u32>,
+    @builtin(global_invocation_id) gid: vec3<u32>,
+) {
+    let h_i = i32(params.height);
+    let col_x = min(gid.x, params.width - 1u);
+    let base_y = i32(wg_id.y * 64u) - 12;
+    let lid = lid_v.y;
+
+    let sy0 = u32(clamp(base_y + i32(lid), 0, h_i - 1));
+    load_into_shared_f16(lid, sy0 * params.width + col_x);
+    if (lid < 24u) {
+        let sy1 = u32(clamp(base_y + i32(lid + 64u), 0, h_i - 1));
+        load_into_shared_f16(lid + 64u, sy1 * params.width + col_x);
+    }
+    workgroupBarrier();
+
     if (gid.x >= params.width || gid.y >= params.height) { return; }
-    let idx = gid.y * params.width + gid.x;
-    let v4 = unpack_hdr(src_f16[idx]);
-    let g = gbuf[idx];
-    let is_d = (g.w & 1u) != 0u;
-    let is_g = (g.w & 4u) != 0u && !is_d;
-    let c_a = unpack4x8unorm(g.x).rgb;
-    let spp_f = max(v4.a, 1.0);
+    let c_slot = lid + 12u;
+    let center_v = sh_v[c_slot];
+    let c_n = sh_n[c_slot];
+    let c_a = sh_a[c_slot];
+    let c_dm = sh_dm[c_slot];
+    let c_d = c_dm.x;
+    let c_demod = c_dm.y;
+    let spp_f = max(c_dm.z, 1.0);
+    let c_glossy = c_dm.w;
+    let is_d = c_demod > 0.5;
+    let is_g = c_glossy > 0.5;
     let max_spp_c2 = select(22.0, 28.0, is_g);
     let c2_fade = clamp((max_spp_c2 - spp_f) / 10.0, 0.0, 1.0);
-    var out_c = v4.rgb;
+    var out_c = center_v;
     if ((is_d || is_g) && c2_fade > 0.001) {
-        let nxy = unpack2x16float(g.y);
-        let nzd = unpack2x16float(g.z);
-        let c_n = vec3<f32>(nxy.x, nxy.y, nzd.x);
-        let c_d = nzd.y;
-        let c_demod = select(0.0, 1.0, is_d);
-        let c_glossy = select(0.0, 1.0, is_g);
-        let c_l = log2(luma(v4.rgb) + 0.05);
+        let c_l = log2(luma(center_v) + 0.05);
         let sigma_c = select(1.45 / pow(spp_f, 0.45) + 0.14, 1.15 / pow(spp_f, 0.45) + 0.14, is_d);
         let sigma_d = max(0.075 * c_d, 0.055);
 
         let offs = array<i32, 7>(-12, -7, -3, 0, 3, 7, 12);
         let kws = array<f32, 7>(0.08, 0.14, 0.19, 0.22, 0.19, 0.14, 0.08);
-        let h_i = i32(params.height);
-        var sum_c = v4.rgb * kws[3];
+        var sum_c = center_v * kws[3];
         var sum_w = kws[3];
         for (var k = 0; k < 7; k = k + 1) {
             if (k == 3) { continue; }
-            let sy = u32(clamp(i32(gid.y) + offs[k], 0, h_i - 1));
-            let tap = eval_atrous_tap(c_n, c_a, c_d, c_demod, c_glossy, c_l, sy * params.width + gid.x, sigma_c, sigma_d);
+            let s_slot = u32(i32(c_slot) + offs[k]);
+            let tap = eval_atrous_tap_sh(c_n, c_a, c_d, c_demod, c_glossy, c_l, s_slot, sigma_c, sigma_d);
             let w = kws[k] * tap.w;
             sum_c += tap.rgb * w;
             sum_w += w;
         }
-        out_c = mix(v4.rgb, sum_c / max(sum_w, 1e-5), c2_fade);
+        out_c = mix(center_v, sum_c / max(sum_w, 1e-5), c2_fade);
     }
     if (is_d) {
         out_c *= safe_albedo(c_a);
     } else if (is_g) {
         out_c = from_reinhard(out_c);
     }
-    dst_f16[idx] = pack_hdr(out_c, spp_f);
+    dst_f16[gid.y * params.width + gid.x] = pack_hdr(out_c, spp_f);
 }

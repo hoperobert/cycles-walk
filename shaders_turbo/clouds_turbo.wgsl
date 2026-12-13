@@ -154,7 +154,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let horizon = mix(horizon_clear, storm_hor, ov * 0.82);
     let rayleigh = mix(horizon, zenith, pow(elev, 0.42));
     let g = 0.78;
-    let mie = (1.0 - g * g) / max(4.0 * PI * pow(1.0 + g * g - 2.0 * g * cos_gamma, 1.5), 1e-4);
+    let mie_d = max(1.0 + g * g - 2.0 * g * cos_gamma, 1e-4);
+    let mie = (1.0 - g * g) / (4.0 * PI * mie_d * sqrt(mie_d));
     var sky = (rayleigh + u.sun_color * (mie * 0.042 * (1.0 - ov * 0.82))) * u.sky_strength;
     if (rd.y < 0.0) {
         sky = mix(horizon * 0.42, vec3<f32>(0.10, 0.11, 0.12), min(-rd.y * 4.0, 1.0)) * u.sky_strength;
@@ -168,7 +169,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let t1 = sqrt(r_e * r_e * b_y * b_y + 2.0 * r_e * CLOUD_TOP_KM) - r_e * b_y;
         let t_max_c = min(t1, 15.0);
         if (t0 < t_max_c) {
-            let steps = 16u;
+            // Adaptive 8-step night clouds vs 16-step daylight clouds (2x faster on dark night worlds like Cyberpunk!)
+            let steps = select(16u, 8u, u.sky_strength <= 0.20 && wu.lightning_flash <= 0.01);
             let ds = (t_max_c - t0) / f32(steps);
             let phase = mix(hg_phase(cos_gamma, 0.74), hg_phase(cos_gamma, -0.24), 0.26) * 4.0 * PI;
             let warm_sunset = 1.0 - smoothstep(0.08, 0.42, sun_y);

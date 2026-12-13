@@ -84,28 +84,59 @@ fn from_space(v: vec3<f32>, alb: vec3<f32>, demod: u32, is_glossy: bool) -> vec3
     return v;
 }
 
+fn pow12(x: f32) -> f32 {
+    let x2 = x * x;
+    let x4 = x2 * x2;
+    return x4 * x4 * x4;
+}
+
+// On-chip 12x12 Workgroup Shared SRAM tile (~4.6 KB -> cuts 5x5 temporal VRAM traffic by 11.1x!)
+var<workgroup> sh_acc: array<vec4<f32>, 144>;
+var<workgroup> sh_gb: array<vec4<u32>, 144>;
+
 @compute @workgroup_size(8, 8, 1)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if (gid.x >= tu.width || gid.y >= tu.height) { return; }
-
-    let idx = gid.y * tu.width + gid.x;
-    let raw_cur = cur_accum[idx];
-
-    // Mode 0: clean reset / seed history snapshot (preserves sample count when seeding from settled frame!)
+fn main(
+    @builtin(workgroup_id) wg_id: vec3<u32>,
+    @builtin(local_invocation_id) lid_v: vec3<u32>,
+    @builtin(global_invocation_id) gid: vec3<u32>,
+) {
+    // Mode 0 is uniform across the entire dispatch -> fast zero-barrier copy!
     if (tu.mode == 0u) {
-        let safe_c = max(raw_cur.rgb, vec3<f32>(0.0));
-        out_hist[idx] = vec4<f32>(safe_c, clamp(f32(tu.frame_index), 1.0, 14.0));
+        if (gid.x >= tu.width || gid.y >= tu.height) { return; }
+        let idx0 = gid.y * tu.width + gid.x;
+        let safe_c = max(cur_accum[idx0].rgb, vec3<f32>(0.0));
+        out_hist[idx0] = vec4<f32>(safe_c, clamp(f32(tu.frame_index), 1.0, 14.0));
         return;
     }
 
-    let cg = unpack_g(cur_gbuf[idx]);
-    let is_inactive_cb = (raw_cur.a < -0.5);
-    let is_sky = (cg.depth >= 99.0);
     let w_i = i32(tu.width);
     let h_i = i32(tu.height);
+    let tile_x0 = i32(wg_id.x * 8u) - 2;
+    let tile_y0 = i32(wg_id.y * 8u) - 2;
+    let lid = lid_v.y * 8u + lid_v.x;
+    for (var t = lid; t < 144u; t = t + 64u) {
+        let tx = i32(t % 12u);
+        let ty = i32(t / 12u);
+        let sx = u32(clamp(tile_x0 + tx, 0, w_i - 1));
+        let sy = u32(clamp(tile_y0 + ty, 0, h_i - 1));
+        let sidx = sy * tu.width + sx;
+        sh_acc[t] = cur_accum[sidx];
+        sh_gb[t] = cur_gbuf[sidx];
+    }
+    workgroupBarrier();
 
-    // 1. Gather robust active-pixel neighborhood statistics (5x5 during motion -> 12-13 active samples instead of 4!
-    //    Eliminates noisy 3x3 clamp boxes that inject grain into temporal history & gives 3x cleaner disocclusion fill!)
+    if (gid.x >= tu.width || gid.y >= tu.height) { return; }
+
+    let idx = gid.y * tu.width + gid.x;
+    let lx = i32(lid_v.x) + 2;
+    let ly = i32(lid_v.y) + 2;
+    let c_slot = u32(ly * 12 + lx);
+    let raw_cur = sh_acc[c_slot];
+    let cg = unpack_g(sh_gb[c_slot]);
+    let is_inactive_cb = (raw_cur.a < -0.5);
+    let is_sky = (cg.depth >= 99.0);
+
+    // 1. On-Chip SRAM 5x5 Active-Pixel Neighborhood Stats & Disocclusion Fill (ZERO extra global VRAM reads!)
     var m1 = vec3<f32>(0.0);
     var m2 = vec3<f32>(0.0);
     var stat_cnt = 0.0;
@@ -117,13 +148,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let rad = select(1, 2, tu.mode == 1u);
 
     for (var dy = -rad; dy <= rad; dy = dy + 1) {
-        let ny = clamp(i32(gid.y) + dy, 0, h_i - 1);
+        let row_sh = (ly + dy) * 12;
         for (var dx = -rad; dx <= rad; dx = dx + 1) {
-            let nx = clamp(i32(gid.x) + dx, 0, w_i - 1);
-            let nidx = u32(ny) * tu.width + u32(nx);
-            let na = cur_accum[nidx];
+            let s_slot = u32(row_sh + lx + dx);
+            let na = sh_acc[s_slot];
             if (na.a < -0.5) { continue; } // Skip inactive checkerboard neighbors
-            let ng = unpack_g(cur_gbuf[nidx]);
+            let ng = unpack_g(sh_gb[s_slot]);
             let nv = to_space(max(na.rgb, vec3<f32>(0.0)), ng.albedo, ng.demod, ng.is_glossy);
 
             let dd = abs(cg.depth - ng.depth);
@@ -147,7 +177,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 // Tight distance-weighted Gaussian falloff preserves crisp shadow edges on checkerboard & disocclusion fill
                 let dist_w = exp(-f32(dx * dx + dy * dy) * 0.85);
                 let w_alb = select(exp(-alb_d2 / (2.0 * 0.14 * 0.14)), 1.0, cg.demod != 0u);
-                let bw = dist_w * w_alb * pow(ndot, 12.0) * exp(-dd / max(0.06 * cg.depth, 0.06));
+                let bw = dist_w * w_alb * pow12(ndot) * exp(-dd / max(0.06 * cg.depth, 0.06));
                 sp_sum += nv * bw;
                 sp_w += bw;
             }
@@ -282,11 +312,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             out_sp = select(cur_val, mix(cur_val, sp_sum / max(sp_w, 1e-5), 0.85), sp_w > 1e-4 && (cg.demod != 0u || cg.is_glossy));
         }
     } else {
-        // Mode 2: Seamless Monotonic Settle Handoff (frames 1..14 after stopping -> smoothly glides 90% -> 0%!)
+        // Mode 2: Fast Seamless Monotonic Settle Handoff (frames 1..10 after stopping -> smoothly glides 88% -> 0%!)
         // Keeps eff_spp strictly monotonic from motion's 9.0 -> settle_n so Cascade 1+2 NEVER snap off-then-on on release!
         let settle_n = max(f32(tu.frame_index), 1.0);
         if (hist_valid) {
-            let w_prev = clamp(0.92 * (1.0 - (settle_n - 1.0) / 14.0), 0.0, 0.90);
+            let w_prev = clamp(0.88 * (1.0 - (settle_n - 1.0) / 10.0), 0.0, 0.88);
             out_sp = mix(cur_val, hist_val, w_prev);
             out_len = max(settle_n, mix(settle_n, min(prev_len, 9.0), w_prev));
         } else {
