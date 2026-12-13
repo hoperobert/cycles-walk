@@ -4,7 +4,7 @@
 // paired with Online GPU vMF Path Guiding, World-Space GI Cache, Sobol-Burley QMC,
 // Multiscatter GGX, packed f16/u8 G-Buffer & HDR buffers, 2-pass separable denoiser, & FidelityFX CAS!
 
-import { TURBO_EXTRA_LEVELS, TurboExtraWorldController } from './scenes_turbo.js?v=32';
+import { TURBO_EXTRA_LEVELS, TurboExtraWorldController } from './scenes_turbo.js?v=33';
 
 const VIEW_NAMES = [
   'AgX (Blender 5.3)',
@@ -258,7 +258,7 @@ async function main() {
 
   // 3. Compile TURBO WGSL shaders (PathTrace + SVGF Temporal Reprojection + On-Chip SRAM Denoise + OCIO Display)
   setStatus('Compiling Turbo SVGF-RT + vMF + f16 WGSL pipelines...');
-  const SHADER_VER = 'v=32';
+  const SHADER_VER = 'v=33';
   const [ptWgsl, tmpWgsl, dnWgsl, dispWgsl, waterWgsl, cloudWgsl] = await Promise.all([
     loadText(`../shaders_turbo/pathtrace_turbo.wgsl?${SHADER_VER}`),
     loadText(`../shaders_turbo/temporal_turbo.wgsl?${SHADER_VER}`),
@@ -1327,9 +1327,8 @@ async function main() {
       state.activeHeight = rh;
     }
 
-    // 3 bounces during active motion (world GI cache already supplies exact multi-bounce at bounce 1-2!)
-    // -> 1.45x faster warp retirement & zero dark flick on release!
-    const activeBounces = state.inMotionMode ? Math.min(state.maxBounces, 3) : state.maxBounces;
+    // Keep 4 bounces during motion so multi-bounce puddle/glass reflections match settled 1:1 (GI cache handles diffuse!)
+    const activeBounces = state.inMotionMode ? Math.min(state.maxBounces, 4) : state.maxBounces;
     const cbMotion = traceRays && useSvgf && state.inMotionMode && state.temporalValid;
 
     // Silky 50-60 FPS Settle Ramp (never tank mobile FPS to 19 with 3-SPP stalls!):
@@ -1499,9 +1498,8 @@ async function main() {
     dispF32[4] = state.exposure;
     dispF32[5] = state.gamma;
     dispF32[6] = state.bloom;
-    // Consistent perceptual FidelityFX CAS across moving & settled (0.26 -> 0.22, ZERO sharpness pop on release!)
-    const casT = state.inMotionMode ? 0.0 : Math.min(1.0, state.sampleCount / 10.0);
-    dispF32[7] = state.viewTransform === 4 ? 0.0 : (0.26 - 0.04 * casT);
+    // Identical constant FidelityFX CAS across moving & settled (ZERO sharpness pop on release!)
+    dispF32[7] = state.viewTransform === 4 ? 0.0 : 0.22;
     device.queue.writeBuffer(dispUniformBuf, 0, dispScratch);
 
     const enc = device.createCommandEncoder();

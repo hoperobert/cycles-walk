@@ -72,16 +72,6 @@ fn luma_t(c: vec3<f32>) -> f32 {
     return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
 }
 
-fn to_reinhard_t(c: vec3<f32>) -> vec3<f32> {
-    let sc = max(c, vec3<f32>(0.0));
-    return sc / (1.0 + luma_t(sc));
-}
-
-fn from_reinhard_t(v: vec3<f32>) -> vec3<f32> {
-    let sc = clamp(v, vec3<f32>(0.0), vec3<f32>(0.975));
-    return sc / max(1.0 - luma_t(sc), 0.025);
-}
-
 fn to_space(c: vec3<f32>, alb: vec3<f32>, demod: u32, is_glossy: bool) -> vec3<f32> {
     if (demod != 0u) { return c / safe_alb(alb); }
     if (is_glossy) { return c / (1.0 + luma_t(c)); }
@@ -157,12 +147,6 @@ fn main(
     var best_fb_d = 1e30;
     var refl_sum = 0.0;
     var refl_w = 0.0;
-    // 3x3 silhouette edge detector + closest-depth velocity dilation + Reinhard RGB AABB for 8x moving TAA!
-    var min_d_3 = cg.depth;
-    var max_d_3 = cg.depth;
-    var edge_min_r = vec3<f32>(1.0);
-    var edge_max_r = vec3<f32>(0.0);
-    var edge_cnt = 0.0;
     // 3x3 (9 taps) on glossy puddles & sky -> 2.8x faster SRAM loop! Skip entirely on active sky pixels!
     let rad = select(1, 2, tu.mode == 1u && !is_sky && !cg.is_glossy);
 
@@ -172,19 +156,8 @@ fn main(
             for (var dx = -rad; dx <= rad; dx = dx + 1) {
                 let s_slot = u32(row_sh + lx + dx);
                 let na = sh_acc[s_slot];
-                let ng = unpack_g(sh_gb[s_slot]);
-                let in_3x3 = abs(dx) <= 1 && abs(dy) <= 1;
-                if (in_3x3) {
-                    min_d_3 = min(min_d_3, ng.depth);
-                    max_d_3 = max(max_d_3, ng.depth);
-                }
                 if (na.a < -0.5) { continue; } // Skip inactive checkerboard neighbors
-                if (in_3x3) {
-                    let nr = to_reinhard_t(na.rgb);
-                    edge_min_r = min(edge_min_r, nr);
-                    edge_max_r = max(edge_max_r, nr);
-                    edge_cnt += 1.0;
-                }
+                let ng = unpack_g(sh_gb[s_slot]);
                 let nv = to_space(max(na.rgb, vec3<f32>(0.0)), ng.albedo, ng.demod, ng.is_glossy);
 
                 let dd = abs(cg.depth - ng.depth);
@@ -231,54 +204,6 @@ fn main(
     let ndc_x = ((f32(gid.x) + 0.5) / f32(tu.width)) * 2.0 - 1.0;
     let ndc_y = 1.0 - ((f32(gid.y) + 0.5) / f32(tu.height)) * 2.0;
     let rd_cur = normalize(tu.cur_fwd + tu.cur_right * (ndc_x * tu.cur_half_w) + tu.cur_up * (ndc_y * tu.cur_half_h));
-
-    // Closest-Depth 3x3 Velocity Dilation + 8x Silhouette & High-Contrast Neon-Edge TAA!
-    // Anti-aliases BOTH thin geometric edges (balusters/stairs) AND flush bright neon sign bars on dark backings at 60 FPS!
-    let depth_edge = (max_d_3 - min_d_3) > max(0.16 * min_d_3, 0.22);
-    let neon_edge = (cg.demod == 0u) && (luma_t(edge_max_r - edge_min_r) > 0.34);
-    let is_geo_edge = (tu.mode == 1u) && !is_sky && !cg.is_glossy && edge_cnt >= 2.0 && (depth_edge || neon_edge);
-    if (is_geo_edge) {
-        let edge_pos = tu.cur_pos + rd_cur * min_d_3;
-        let erel = edge_pos - tu.prev_pos;
-        let epz = dot(erel, tu.prev_fwd);
-        if (epz > 0.05) {
-            let epu = (dot(erel, tu.prev_right) / (epz * tu.prev_half_w)) * 0.5 + 0.5;
-            let epv = 0.5 - (dot(erel, tu.prev_up) / (epz * tu.prev_half_h)) * 0.5;
-            if (epu >= 0.0 && epu <= 1.0 && epv >= 0.0 && epv <= 1.0) {
-                let pwi = i32(tu.prev_width);
-                let phi = i32(tu.prev_height);
-                let efx = epu * f32(tu.prev_width) - 0.5;
-                let efy = epv * f32(tu.prev_height) - 0.5;
-                let ex0 = i32(floor(efx));
-                let ey0 = i32(floor(efy));
-                let etx = fract(efx);
-                let ety = fract(efy);
-                let ebws = array<f32, 4>((1.0 - etx) * (1.0 - ety), etx * (1.0 - ety), (1.0 - etx) * ety, etx * ety);
-                let eox = array<i32, 4>(0, 1, 0, 1);
-                let eoy = array<i32, 4>(0, 0, 1, 1);
-                var eh_sum = vec3<f32>(0.0);
-                var eh_len = 0.0;
-                var eh_w = 0.0;
-                for (var k = 0; k < 4; k = k + 1) {
-                    let sx = clamp(ex0 + eox[k], 0, pwi - 1);
-                    let sy = clamp(ey0 + eoy[k], 0, phi - 1);
-                    let ph = prev_hist[u32(sy) * tu.prev_width + u32(sx)];
-                    let w = ebws[k];
-                    eh_sum += to_reinhard_t(ph.rgb) * w;
-                    eh_len += ph.a * w;
-                    eh_w += w;
-                }
-                let hist_r = clamp(eh_sum / max(eh_w, 1e-5), max(edge_min_r - vec3<f32>(0.015), vec3<f32>(0.0)), min(edge_max_r + vec3<f32>(0.015), vec3<f32>(0.975)));
-                let cur_lin = max(from_space(cur_val, cg.albedo, cg.demod, cg.is_glossy), vec3<f32>(0.0));
-                let cur_r = to_reinhard_t(cur_lin);
-                let taa_a = select(0.18, 0.06, is_inactive_cb);
-                let out_lin = max(from_reinhard_t(mix(hist_r, cur_r, taa_a)), vec3<f32>(0.0));
-                out_hist[idx] = vec4<f32>(out_lin, clamp(eh_len / max(eh_w, 1e-5) + select(1.0, 0.0, is_inactive_cb), 4.0, 12.0));
-                return;
-            }
-        }
-    }
-
     let surf_pos = select(tu.cur_pos + rd_cur * cg.depth, tu.prev_pos + rd_cur * 1000.0, is_sky);
     let cam_delta = length(tu.cur_pos - tu.prev_pos);
     let eff_refl_enc = select(cg.refl_enc, select(0.0, refl_sum / max(refl_w, 1e-5), refl_w > 1e-4), is_inactive_cb && cg.is_glossy);
@@ -443,16 +368,16 @@ fn main(
             out_sp = select(cur_val, mix(cur_val, sp_sum / max(sp_w, 1e-5), fill_w), sp_w > 1e-4 && (cg.demod != 0u || cg.is_glossy));
         }
     } else {
-        // Mode 2: Fast Seamless Monotonic Settle Handoff (frames 1..10 after stopping -> faster settle on crisp puddles!)
+        // Mode 2: Seamless Monotonic Settle Handoff (frames 1..10 after stopping -> ZERO pop on walls, puddles, or edges!)
         let settle_n = max(f32(tu.frame_index), 1.0);
         if (hist_valid) {
-            let max_prev = select(0.88, 0.55, cg.is_glossy);
-            let span = select(10.0, 5.0, cg.is_glossy);
+            let max_prev = select(0.88, 0.84, cg.is_glossy);
+            let span = select(10.0, 8.0, cg.is_glossy);
             let w_prev = clamp(max_prev * (1.0 - (settle_n - 1.0) / span), 0.0, max_prev);
             out_sp = mix(cur_val, hist_val, w_prev);
-            out_len = max(settle_n, mix(settle_n, min(prev_len, select(16.0, 6.0, cg.is_glossy)), w_prev));
+            out_len = max(settle_n, mix(settle_n, min(prev_len, select(16.0, 9.0, cg.is_glossy)), w_prev));
         } else {
-            out_sp = select(cur_val, mix(cur_val, sp_sum / max(sp_w, 1e-5), select(0.55, 0.25, cg.is_glossy)), sp_w > 1e-4 && settle_n <= 2.0 && (cg.demod != 0u || cg.is_glossy));
+            out_sp = select(cur_val, mix(cur_val, sp_sum / max(sp_w, 1e-5), select(0.55, 0.45, cg.is_glossy)), sp_w > 1e-4 && settle_n <= 2.0 && (cg.demod != 0u || cg.is_glossy));
             out_len = settle_n;
         }
     }
