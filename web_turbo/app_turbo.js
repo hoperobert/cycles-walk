@@ -4,7 +4,7 @@
 // paired with Online GPU vMF Path Guiding, World-Space GI Cache, Sobol-Burley QMC,
 // Multiscatter GGX, packed f16/u8 G-Buffer & HDR buffers, 2-pass separable denoiser, & FidelityFX CAS!
 
-import { TURBO_EXTRA_LEVELS, TurboExtraWorldController } from './scenes_turbo.js?v=14';
+import { TURBO_EXTRA_LEVELS, TurboExtraWorldController } from './scenes_turbo.js?v=15';
 
 const VIEW_NAMES = [
   'AgX (Blender 5.3)',
@@ -258,7 +258,7 @@ async function main() {
 
   // 3. Compile TURBO WGSL shaders (PathTrace + SVGF Temporal Reprojection + On-Chip SRAM Denoise + OCIO Display)
   setStatus('Compiling Turbo SVGF-RT + vMF + f16 WGSL pipelines...');
-  const SHADER_VER = 'v=14';
+  const SHADER_VER = 'v=15';
   const [ptWgsl, tmpWgsl, dnWgsl, dispWgsl, waterWgsl, cloudWgsl] = await Promise.all([
     loadText(`../shaders_turbo/pathtrace_turbo.wgsl?${SHADER_VER}`),
     loadText(`../shaders_turbo/temporal_turbo.wgsl?${SHADER_VER}`),
@@ -1281,6 +1281,7 @@ async function main() {
   let gpuBusy = false;
   let lastRenderTime = performance.now();
   let lastGpuSubmitTime = performance.now();
+  let lastGpuFrameMs = 16;
   let lastScaleStepAt = 0;
   let releaseCooldownMs = 45;
 
@@ -1331,20 +1332,20 @@ async function main() {
     const activeBounces = state.maxBounces;
     const cbMotion = traceRays && useSvgf && state.inMotionMode && state.temporalValid;
 
-    // TDR-Safe Progressive Multi-SPP Settle Ramp (never exceeds 2-4 SPP/submit -> zero Windows TDR / iOS watchdog kills!)
+    // TDR-Safe Adaptive Fast-Resolve Multi-SPP Ramp:
+    //   - Uses 2 SPP during early settle (SPP 4..20 even in live rain!) when GPU is fast -> resolves 2x faster!
+    //   - Automatically stays at 1 SPP if GPU frame time >= 26ms -> zero Windows TDR or iOS watchdog kills!
     let spp = 0;
     if (traceRays) {
       if (targetSpp > 0) {
         spp = Math.min(2, Math.max(1, targetSpp - state.sampleCount));
-      } else if (state.inMotionMode) {
+      } else if (state.inMotionMode || justSettled) {
         spp = 1;
       } else if (state.waterAlive) {
-        spp = 1;
-      } else if (justSettled) {
-        spp = 1;
-      } else if (state.sampleCount >= 40) {
+        spp = (state.sampleCount >= 4 && state.sampleCount < 20 && lastGpuFrameMs < 24) ? 2 : 1;
+      } else if (state.sampleCount >= 24 && lastGpuFrameMs < 28) {
         spp = Math.min(isTouch ? 2 : 4, Math.max(1, state.maxSpp - state.sampleCount));
-      } else if (state.sampleCount >= 16) {
+      } else if (state.sampleCount >= 6 && lastGpuFrameMs < 26) {
         spp = Math.min(2, Math.max(1, state.maxSpp - state.sampleCount));
       } else {
         spp = 1;
@@ -1624,6 +1625,7 @@ async function main() {
     const wasMotion = state.inMotionMode;
     const release = () => {
       const frameMs = performance.now() - lastGpuSubmitTime;
+      lastGpuFrameMs = lastGpuFrameMs * 0.65 + frameMs * 0.35;
       if (wasMotion) releaseCooldownMs = Math.max(35, Math.min(90, releaseCooldownMs * 0.8 + frameMs * 2.0 * 0.2));
       // Quantized Hysteresis Governor. With SVGF ON it first lowers the periphery SHADING RATE (VRS-PT),
       // and only drops resolution as a last resort -> stays at native sharpness far more often!

@@ -1603,10 +1603,10 @@ function buildCyberpunkStreet() {
         const vx = (b % 2 === 0) ? (sx1 - 0.34) : (sx0 + 0.28);
         mb.addBox([vx, by - 0.22, zPos - 0.17], [vx + 0.09, by + 0.20, zPos + 0.17], m, false);
       } else if (style === 1) {
-        // Futuristic glowing neon rings & vertical pulse bars (12x6 smooth octahedral tori -> fast BVH!)
+        // Futuristic glowing neon rings & vertical pulse bars (10x5 smooth octahedral tori -> ultra-fast BVH!)
         if (b % 2 === 0) {
-          mb.addTorus(scx, by, zPos - 0.15, 0.28, 0.042, 12, 6, m, Math.PI * 0.5, 0);
-          mb.addTorus(scx, by, zPos + 0.15, 0.28, 0.042, 12, 6, m, Math.PI * 0.5, 0);
+          mb.addTorus(scx, by, zPos - 0.15, 0.28, 0.042, 10, 5, m, Math.PI * 0.5, 0);
+          mb.addTorus(scx, by, zPos + 0.15, 0.28, 0.042, 10, 5, m, Math.PI * 0.5, 0);
         } else {
           mb.addBox([sx0 + 0.24, by - 0.05, zPos - 0.17], [sx1 - 0.24, by + 0.05, zPos + 0.17], trimMat, false);
           mb.addBox([sx0 + 0.34, by - 0.22, zPos - 0.17], [sx1 - 0.34, by - 0.14, zPos + 0.17], neonMat, false);
@@ -1635,8 +1635,8 @@ function buildCyberpunkStreet() {
   mb.addBox([-5.0, 13.55, 20.95], [5.0, 13.80, 21.15], 8, false);
   mb.addBox([-5.0, 8.8, 20.95], [-4.75, 13.80, 21.15], 7, false);
   mb.addBox([4.75, 8.8, 20.95], [5.0, 13.80, 21.15], 8, false);
-  mb.addTorus(0.0, 11.3, 20.85, 1.85, 0.11, 36, 12, 7, Math.PI * 0.5, 0);
-  mb.addTorus(0.0, 11.3, 20.78, 1.15, 0.08, 32, 10, 8, Math.PI * 0.5, 0);
+  mb.addTorus(0.0, 11.3, 20.85, 1.85, 0.11, 22, 6, 7, Math.PI * 0.5, 0);
+  mb.addTorus(0.0, 11.3, 20.78, 1.15, 0.08, 18, 6, 8, Math.PI * 0.5, 0);
   // Street-level glowing portal frame with deep dark industrial tunnel shutters & warm horizon exit bar!
   mb.addBox([-2.8, 0.0, 21.1], [-2.55, 4.8, 21.55], 11, false);
   mb.addBox([2.55, 0.0, 21.1], [2.8, 4.8, 21.55], 11, false);
@@ -1650,7 +1650,7 @@ function buildCyberpunkStreet() {
   for (const lz of [-9.5, -1.8, 12.2]) {
     for (const side of [-1, 1]) {
       const px = side * 4.75;
-      mb.addCylinder(px, 0.16, 4.65, lz, 0.085, 0.065, 14, 4, true);
+      mb.addCylinder(px, 0.16, 4.65, lz, 0.085, 0.065, 8, 4, true);
       const ax0 = side < 0 ? px : px - 1.15;
       const ax1 = side < 0 ? px + 1.15 : px;
       mb.addBox([ax0, 4.56, lz - 0.06], [ax1, 4.68, lz + 0.06], 3, false);
@@ -1664,8 +1664,8 @@ function buildCyberpunkStreet() {
     if (Math.abs(bz - 5.8) < 1.0 || Math.abs(bz - 8.8) < 1.0) continue;
     for (const side of [-1, 1]) {
       const bx = side * 4.55;
-      mb.addCylinder(bx, 0.16, 0.92, bz, 0.07, 0.065, 12, 4, false);
-      mb.addCylinder(bx, 0.86, 0.90, bz, 0.074, 0.074, 12, side < 0 ? 8 : 7, false);
+      mb.addCylinder(bx, 0.16, 0.92, bz, 0.07, 0.065, 8, 4, false);
+      mb.addCylinder(bx, 0.86, 0.90, bz, 0.074, 0.074, 8, side < 0 ? 8 : 7, false);
     }
   }
 
@@ -1676,7 +1676,7 @@ function buildCyberpunkStreet() {
   mb.addBox([-5.30, 2.66, -1.95], [-5.22, 2.74, 0.35], 10, false); // Acid lime canopy strip
   mb.addBox([-6.32, 0.36, -1.96], [-5.28, 2.72, -1.90], 5, false); // Thin-film glass back
   mb.addBox([-6.32, 0.36,  0.34], [-5.28, 2.72,  0.40], 5, false); // Thin-film glass front
-  mb.addCylinder(-5.80, 0.36, 1.05, -0.80, 0.36, 0.28, 18, 16, false); // Brushed copper pedestal
+  mb.addCylinder(-5.80, 0.36, 1.05, -0.80, 0.36, 0.28, 12, 16, false); // Brushed copper pedestal
   mb.addOctaCrystal(-5.80, 1.78, -0.80, 0.38, 0.62, 0.38, 8, 15, 0.35); // Cauchy crystal hologram diamond!
 
   // Glowing Ramen / Noodle Stall Counter on Right Sidewalk (z = 2.4, x = +5.9)

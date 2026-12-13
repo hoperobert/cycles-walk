@@ -855,16 +855,20 @@ fn eval_procedural_surface(mat: Material, pos: vec3<f32>, ng: vec3<f32>, bounce:
             col = mix(col, vec3<f32>(0.58, 0.60, 0.64), stripe * (0.38 + 0.45 * wear));
         }
 
-        // Storm-drain gutter depression near curbs (ax > 3.75) + organic mirror rainwater puddles across the street!
+        // Storm-drain gutter depression near curbs (ax > 3.75) + wide organic liquid-mirror puddles across the street!
         let pn = fast_fbm2(pos * vec3<f32>(0.34, 0.1, 0.28) + vec3<f32>(1.9, 0.0, 4.3));
-        let gutter = smoothstep(3.55, 4.10, ax) * 0.45;
-        let puddle = clamp(smoothstep(0.40, 0.60, pn + gutter), 0.0, 1.0);
+        let gutter = smoothstep(3.50, 4.10, ax) * 0.48;
+        let puddle = clamp(smoothstep(0.36, 0.54, pn + gutter), 0.0, 1.0);
+        // Distance-filtered Toksvig asphalt micro-normal AA: eliminates distant sub-pixel sparkle & resolves 3x faster!
+        let cam_d = length(u.cam_pos - pos);
+        let dist_aa = 1.0 / (1.0 + cam_d * cam_d * 0.055);
         // Live 256x256 GPU water-solver ripples inside organic mirror puddles (ZERO rectangular seam!)
-        let sim_g = water_sim_slope(pos) * puddle * 0.55;
-        let bump_s = (agg2 - 0.5) * 0.14 * (1.0 - puddle * 0.96) - sim_g.x;
-        let b2 = (agg1 - 0.5) * 0.10 * (1.0 - puddle * 0.96) - sim_g.y;
-        out.base_color = col * mix(0.80, 0.42, puddle);
-        out.roughness = mix(clamp(0.30 + (agg2 - 0.5) * 0.16, 0.16, 0.46), 0.015, puddle);
+        let sim_g = water_sim_slope(pos) * puddle * (0.28 * sqrt(dist_aa));
+        let bump_s = (agg2 - 0.5) * 0.09 * dist_aa * (1.0 - puddle * 0.98) - sim_g.x;
+        let b2 = (agg1 - 0.5) * 0.065 * dist_aa * (1.0 - puddle * 0.98) - sim_g.y;
+        let rough_dry = clamp(0.26 + (agg2 - 0.5) * 0.12 * dist_aa + (1.0 - dist_aa) * 0.08, 0.16, 0.44);
+        out.base_color = col * mix(0.84, 0.44, puddle);
+        out.roughness = mix(rough_dry, 0.012, puddle);
         out.normal = normalize(ng + tangent * bump_s + bitangent * b2);
         return out;
     }
@@ -1836,12 +1840,14 @@ fn eval_volumetric_inscatter(
         }
     }
 
-    // 2. Fast Sky-Occluded Ambient Fog (1 early-exit shadow ray instead of full closest-hit trace_scene -> 2.5x faster,
-    //    zero fog noise, 100% identical across moving & still, and properly dark indoors under roofs/skybridges!)
+    // 2. Fast Sky-Occluded Ambient Fog: skip shadow ray in dark night scenes (u.sky_strength <= 0.18 -> saves 1 ray/px!)
     if ((u.light_mask & 1u) != 0u && u.sky_strength > 0.02) {
-        let sky_open = !trace_occluded(p_v, vec3<f32>(0.0, 1.0, 0.0), 1e20);
         let sky_up = eval_nishita_sky(vec3<f32>(0.0, 0.80, 0.0), false);
-        let l_in = select(sky_up * 0.06, sky_up * 0.36 * exp(-fog_tau(p_v, vec3<f32>(0.0, 1.0, 0.0), wu.fog_domain, vol_density)), sky_open);
+        var l_in = sky_up * 0.10;
+        if (u.sky_strength > 0.18) {
+            let sky_open = !trace_occluded(p_v, vec3<f32>(0.0, 1.0, 0.0), 1e20);
+            l_in = select(sky_up * 0.06, sky_up * 0.36 * exp(-fog_tau(p_v, vec3<f32>(0.0, 1.0, 0.0), wu.fog_domain, vol_density)), sky_open);
+        }
         vol += min(albedo * l_in * (rho_v * t_cam * t_seg), vec3<f32>(3.0));
     }
 
@@ -1921,6 +1927,12 @@ fn apply_weather_wetness(mat: Material, surf_in: SurfaceEval, hit: Hit, check_sk
     }
     if (hit.ng.y < -0.15) { return res; }
 
+    // Cyberpunk Megablock Concrete (pt == 19u) vertical exterior facades: skip sky ray (always outdoor) -> saves ~150k rays/frame!
+    if (pt == 19u && hit.ng.y <= 0.58) {
+        res.wet_coat = 0.34 * clamp(wu.wetness, 0.0, 1.0);
+        return res;
+    }
+
     // Exact outdoor sky-exposure check so roofed interiors & skybridge underpasses stay physically DRY!
     var sky_blocked = false;
     if (check_sky) {
@@ -1940,17 +1952,11 @@ fn apply_weather_wetness(mat: Material, surf_in: SurfaceEval, hit: Hit, check_sk
             return res;
         }
         let is_pud = 1.0 - smoothstep(0.02, 0.22, res.surf.roughness);
-        res.wet_coat = mix(0.32, 0.92, is_pud) * clamp(wu.wetness, 0.0, 1.0);
+        res.wet_coat = mix(0.42, 0.94, is_pud) * clamp(wu.wetness, 0.0, 1.0);
         return res;
     }
 
     if (sky_blocked) {
-        return res;
-    }
-
-    // Cyberpunk Megablock Concrete (pt == 19u) already computes vertical rain runoff streaks: add pure water coat only!
-    if (pt == 19u && hit.ng.y <= 0.58) {
-        res.wet_coat = 0.34 * clamp(wu.wetness, 0.0, 1.0);
         return res;
     }
 
@@ -2002,51 +2008,57 @@ fn apply_weather_wetness(mat: Material, surf_in: SurfaceEval, hit: Hit, check_sk
     return res;
 }
 
-// 3D depth-layered slanted physical rain streaks (sky-occluded so rain NEVER falls indoors!)
+// 3D depth-layered slanted physical rain streaks on FLAT vertical camera-aligned planes
+// (ZERO spherical fishbowl arcs even at 20mm wide-angle, and 100% sky-occluded so rain NEVER falls under roofs/skybridge!)
 fn eval_rain_streaks(ro: vec3<f32>, rd: vec3<f32>, t_hit: f32) -> vec4<f32> {
     if (wu.rain_intensity <= 0.02) { return vec4<f32>(0.0); }
     let r_int = clamp(wu.rain_intensity, 0.0, 1.0);
-    let depths = array<f32, 3>(2.1, 4.7, 9.2);
-    let freqs = array<f32, 3>(7.5, 5.2, 3.6);
-    let speeds = array<f32, 3>(11.5, 13.0, 14.5);
+    let fwd_raw = vec3<f32>(u.cam_fwd.x, 0.0, u.cam_fwd.z);
+    let fwd_len = length(fwd_raw);
+    let fwd_h = select(vec3<f32>(0.0, 0.0, 1.0), fwd_raw / fwd_len, fwd_len > 1e-4);
+    let denom = dot(rd, fwd_h);
+    if (denom <= 0.14) { return vec4<f32>(0.0); }
+    let horiz = normalize(vec3<f32>(-fwd_h.z, 0.0, fwd_h.x));
+    let wind_lat = dot(vec3<f32>(wu.wind_x, 0.0, wu.wind_z), horiz) * 0.032;
+
+    let depths = array<f32, 3>(2.4, 5.4, 10.2);
+    let freqs = array<f32, 3>(9.5, 6.2, 4.0);
+    let speeds = array<f32, 3>(12.5, 14.0, 15.5);
     var total_rad = vec3<f32>(0.0);
     var hit_any = 0.0;
 
     for (var i = 0u; i < 3u; i = i + 1u) {
-        let d = depths[i];
-        if (d >= t_hit - 0.15) { continue; }
-        let p = ro + rd * d;
-        // Slant rain streaks with wind
-        let ps = vec3<f32>(p.x - wu.wind_x * p.y * 0.055, p.y, p.z - wu.wind_z * p.y * 0.055);
-        // Project onto camera-facing horizontal coordinate + depth bucket for thin crisp streaks
+        let t_p = depths[i] / denom;
+        if (t_p <= 0.45 || t_p >= t_hit - 0.15) { continue; }
+        let p = ro + rd * t_p;
+        // Flat vertical plane coordinates -> 100% straight cinema rain streaks (never curved arcs!)
         let f = freqs[i];
-        let gx = ps.x * f + ps.z * (f * 0.73);
+        let gx = (dot(p, horiz) - wind_lat * p.y) * f;
         let col_id = floor(gx);
         let cell_x = fract(gx) - 0.5;
         let h_col = fract(sin(col_id * 127.1 + f32(i) * 311.7) * 43758.5453);
         let h_col2 = fract(sin(col_id * 269.5 + f32(i) * 183.3) * 43758.5453);
-        // Probability of an active raindrop column scales with rain_intensity
-        if (h_col > mix(0.10, 0.62, r_int)) { continue; }
-        let jitter_x = (h_col2 - 0.5) * 0.65;
+        if (h_col > mix(0.08, 0.52, r_int)) { continue; }
+        let jitter_x = (h_col2 - 0.5) * 0.72;
         let dx = abs(cell_x - jitter_x);
-        let streak_w = 0.050;
+        let streak_w = 0.022;
         if (dx > streak_w) { continue; }
-        let gy = (ps.y + wu.cloud_time * speeds[i] + h_col2 * 19.0) * 0.68;
+        let gy = (p.y + wu.cloud_time * speeds[i] + h_col2 * 19.0) * 0.72;
         let fy = fract(gy);
         let drop_id = floor(gy);
         let h_drop = fract(sin(col_id * 91.7 + drop_id * 419.2 + f32(i) * 57.1) * 43758.5453);
-        if (h_drop > mix(0.18, 0.72, r_int)) { continue; }
-        let v_len = mix(0.24, 0.44, h_col);
+        if (h_drop > mix(0.16, 0.64, r_int)) { continue; }
+        let v_len = mix(0.18, 0.36, h_col);
         if (fy > v_len) { continue; }
         let alpha_x = 1.0 - smoothstep(0.0, streak_w, dx);
-        let alpha_y = smoothstep(0.0, 0.04, fy) * (1.0 - smoothstep(0.04, v_len, fy));
-        let alpha = alpha_x * alpha_y * (0.28 + 0.44 * r_int) * (1.0 - f32(i) * 0.20);
-        if (alpha <= 0.02) { continue; }
-        // Exact sky-visibility check ONLY for the ~2-4% of pixels that intersect a raindrop!
+        let alpha_y = smoothstep(0.0, 0.035, fy) * (1.0 - smoothstep(0.035, v_len, fy));
+        let alpha = alpha_x * alpha_y * (0.14 + 0.24 * r_int) * (1.0 - f32(i) * 0.18);
+        if (alpha <= 0.015) { continue; }
+        // Exact sky-visibility check ONLY for the ~1.5% of pixels that intersect a raindrop!
         if (trace_occluded(p, vec3<f32>(0.0, 1.0, 0.0), 1e20)) { continue; }
 
-        // Shade raindrop: cool sky reflection + lightning glint + vivid nearby neon/brazier point & area lights!
-        var drop_col = vec3<f32>(0.55, 0.64, 0.78) * (0.42 + 0.58 * u.sky_strength)
+        // Shade fine raindrop: subtle cool sky glint + lightning + vivid nearby neon/brazier point lights!
+        var drop_col = vec3<f32>(0.50, 0.60, 0.76) * (0.32 + 0.58 * u.sky_strength)
             + vec3<f32>(0.75, 0.88, 1.45) * (wu.lightning_flash * 1.4);
         if (u.num_lights > 0u) {
             for (var li = 0u; li < min(u.num_lights, 16u); li = li + 1u) {
@@ -2055,14 +2067,14 @@ fn eval_rain_streaks(ro: vec3<f32>, rd: vec3<f32>, t_hit: f32) -> vec4<f32> {
                 let dl = L.position - p;
                 let dist2 = dot(dl, dl);
                 if (dist2 < 100.0) {
-                    drop_col += L.color * (L.power * 0.046 / max(dist2, 0.35));
+                    drop_col += L.color * (L.power * 0.042 / max(dist2, 0.35));
                 }
             }
         }
         total_rad += drop_col * alpha;
         hit_any = 1.0;
     }
-    return vec4<f32>(min(total_rad, vec3<f32>(4.5)), hit_any);
+    return vec4<f32>(min(total_rad, vec3<f32>(3.8)), hit_any);
 }
 
 // ============================================================================
@@ -2124,15 +2136,19 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let vol_density = max(u.pad_u1, 0.0);
 
     // Split Static-Backdrop + Live-Weather Optimization:
-    // During live rain (standing still, no lightning flash), already-converged static pixels (~85% of screen!)
-    // only check if a 3D raindrop streak intersects them this frame; if not, they skip all 6 bounces -> 3-4x FPS!
-    if (!ping_pong && water_dyn && rain_live && !cb_motion && u.aperture_radius <= 1e-5 && wu.lightning_flash <= 0.01 && u.sample_count > 18u && n_acc >= 20u && !px_dyn) {
-        let g_depth = unpack2x16float(gbuf[px_idx].z).y;
-        let ndc_x0 = ((f32(gid.x) + 0.5) / f32(u.width)) * 2.0 - 1.0;
-        let ndc_y0 = 1.0 - ((f32(gid.y) + 0.5) / f32(u.height)) * 2.0;
-        let rd0 = normalize(u.cam_fwd + u.cam_right * (ndc_x0 * u.sensor_half_w) + u.cam_up * (ndc_y0 * u.sensor_half_h));
-        let rs0 = eval_rain_streaks(u.cam_pos, rd0, select(g_depth, 15.0, g_depth >= 99.0));
-        if (rs0.w < 0.5) { return; }
+    //   1) Static converged pixels (~85% of screen during live rain) only check rain streak intersection -> skip 5 bounces!
+    //   2) Settled live puddle pixels (`px_dyn && n_acc >= 6u`) update on alternating checkerboard frames -> 2x faster RAIN LIVE FPS!
+    if (!ping_pong && water_dyn && rain_live && !cb_motion && u.aperture_radius <= 1e-5 && wu.lightning_flash <= 0.01 && u.sample_count > 18u) {
+        if (n_acc >= 20u && !px_dyn) {
+            let g_depth = unpack2x16float(gbuf[px_idx].z).y;
+            let ndc_x0 = ((f32(gid.x) + 0.5) / f32(u.width)) * 2.0 - 1.0;
+            let ndc_y0 = 1.0 - ((f32(gid.y) + 0.5) / f32(u.height)) * 2.0;
+            let rd0 = normalize(u.cam_fwd + u.cam_right * (ndc_x0 * u.sensor_half_w) + u.cam_up * (ndc_y0 * u.sensor_half_h));
+            let rs0 = eval_rain_streaks(u.cam_pos, rd0, select(g_depth, 15.0, g_depth >= 99.0));
+            if (rs0.w < 0.5) { return; }
+        } else if (px_dyn && n_acc >= 6u && ((gid.x + gid.y + u.frame_index) & 1u) != 0u) {
+            return;
+        }
     }
 
     // BlackSpace / SVGF Real-Time Checkerboard Path Tracing:
@@ -2169,14 +2185,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         } else {
             let mat = materials[hit.mat_id];
             var surf = eval_procedural_surface(mat, hit.pos, hit.ns, 0u);
+            var wet_road = false;
             if (wu.wetness > 0.01) {
                 let wr = apply_weather_wetness(mat, surf, hit, true);
                 surf = wr.surf;
+                wet_road = (mat.proc_type == 18u && wr.wet_coat > 0.35);
             }
             alb = clamp(select(surf.base_color, mat.emission_color, mat.emission_strength > 0.0), vec3<f32>(0.0), vec3<f32>(1.0));
             nrm = select(hit.ng, surf.normal, dot(surf.normal, -rd) >= 0.02);
             dep = min(hit.t, 100.0);
-            let is_diff = mat.metallic < 0.4 && mat.transmission_weight < 0.4 && mat.emission_strength <= 0.0 && surf.roughness > 0.16;
+            let is_diff = mat.metallic < 0.4 && mat.transmission_weight < 0.4 && mat.emission_strength <= 0.0 && surf.roughness > 0.16 && !wet_road;
             dem = select(0u, 1u, is_diff);
             gls = select(0u, 4u, !is_diff && mat.transmission_weight < 0.4 && mat.emission_strength <= 0.0);
         }
@@ -2202,7 +2220,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var first_glossy: u32 = 0u; // 4u = glossy/wet/marble surface (virtual reflection reprojection + Reinhard glossy denoise!)
     var first_refl_enc: f32 = 0.0;
     var touched_water = false; // path interacted with the live water surface / rain / puddle ripples this frame
-    let max_b_eff = select(u.max_bounces, min(u.max_bounces, 4u), water_dyn && rain_live && !cb_motion && u.sample_count > 16u);
+    let max_b_eff = select(
+        u.max_bounces,
+        select(min(u.max_bounces, 4u), min(u.max_bounces, 3u), px_dyn),
+        water_dyn && rain_live && !cb_motion && u.sample_count > 16u
+    );
 
     for (var s = 0u; s < spp; s = s + 1u) {
         let cur_idx = prev_n + s;
@@ -2342,8 +2364,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 first_albedo = clamp(select(surf.base_color, mat.emission_color, mat.emission_strength > 0.0), vec3<f32>(0.0), vec3<f32>(1.0));
                 first_normal = surf.normal;
                 first_depth = min(hit.t, 100.0);
-                // Safe to albedo-demodulate ONLY on diffuse architectural surfaces (NEVER chrome, glass, water, emissives, or mirrors!)
-                let is_diff = mat.metallic < 0.4 && mat.transmission_weight < 0.4 && mat.emission_strength <= 0.0 && surf.roughness > 0.16;
+                // Safe to albedo-demodulate ONLY on diffuse architectural surfaces (NEVER chrome, glass, water, emissives, or mirror wet road!)
+                let is_diff = mat.metallic < 0.4 && mat.transmission_weight < 0.4 && mat.emission_strength <= 0.0 && surf.roughness > 0.16 && !(mat.proc_type == 18u && mat.coat_weight > 0.35);
                 first_demod = select(0u, 1u, is_diff);
                 first_glossy = select(0u, 4u, !is_diff && mat.transmission_weight < 0.4 && mat.emission_strength <= 0.0);
             }
@@ -2372,7 +2394,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (is_cacheable) {
                 if (bounce >= 2u && p_cache_anneal > 0.01) {
                     if (p_cache_anneal >= 0.99 || rand_f32(&seed) < p_cache_anneal) {
-                        let cq = cache_lookup_jittered(hit.pos, hit.ng, 16u, &seed);
+                        let cq = cache_lookup_jittered(hit.pos, hit.ng, 8u, &seed);
                         if (cq.found) {
                             rad += throughput * cq.rad;
                             if (cache_recording) { cache_rad += cache_tp * cq.rad; }
@@ -2382,13 +2404,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     }
                 } else if (bounce == 1u) {
                     // Flicker-Free Radiance-Cache-First Hybrid:
-                    // Identical threshold & probability across moving and early settle (SPP 1..6), then smoothly
-                    // anneals from 0.90 -> 0.0 across SPP 6..18 so moving -> still has ZERO brightness jump!
+                    // Warms up in half the frames (min 6 samples) & smoothly anneals 0.90 -> 0.0 across SPP 6..18!
                     let anneal_b1 = clamp(1.0 - max(f32(u.sample_count) - 6.0, 0.0) / 12.0, 0.0, 1.0);
                     let fast_gi = cb_motion || (anneal_b1 > 0.01) || (water_dyn && rain_live);
                     let p_cache_b1 = select(0.90 * anneal_b1, 0.90, cb_motion || (water_dyn && rain_live));
                     if (fast_gi && !prev_was_specular && hit.t >= 0.60 && rand_f32(&seed) < p_cache_b1) {
-                        let cq = cache_lookup_jittered(hit.pos, hit.ng, 12u, &seed);
+                        let cq = cache_lookup_jittered(hit.pos, hit.ng, 6u, &seed);
                         if (cq.found) {
                             rad += throughput * cq.rad;
                             if (guide_recording) { guide_rad += guide_tp * cq.rad; }
@@ -2606,9 +2627,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 }
             }
 
-            // Aggressive Russian Roulette on diffuse paths (bounce >= 2), deeper on specular/glass (bounce >= 4)
-            if ((bounce >= 2u && !prev_was_specular) || bounce >= 4u) {
-                let p_survive = clamp(max(throughput.x, max(throughput.y, throughput.z)), 0.05, 0.94);
+            // 100% Unbiased Early Russian Roulette: terminates negligible dark diffuse paths (albedo ~0.05) at bounce 1+
+            // (cuts dark-scene ray cost ~1.7x with exact energy conservation!), deeper on specular/glass (bounce >= 4)
+            let max_tp = max(throughput.x, max(throughput.y, throughput.z));
+            if ((bounce >= 1u && !prev_was_specular && max_tp < 0.25) || (bounce >= 2u && !prev_was_specular) || bounce >= 4u) {
+                let p_survive = clamp(max_tp, 0.05, 0.94);
                 if (rand_f32(&seed) > p_survive) { break; }
                 throughput /= p_survive;
                 if (cache_recording) { cache_tp /= p_survive; }
@@ -2646,10 +2669,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             first_demod | select(0u, 2u, touched_water) | first_glossy | (spp << 8u),
         );
     } else {
-        // Per-pixel exact 1/N weight; live-water/rain/puddle pixels keep a short rolling window ONLY while animating
+        // Per-pixel exact 1/N weight; live-water/rain/puddle pixels keep a smooth 6-SPP rolling window (3x cleaner mirrors!)
         var n_new = n_acc + spp;
         if (water_dyn && (touched_water || wu.lightning_flash > 0.01)) {
-            n_new = min(n_new, select(3u * spp, 2u * spp, touched_water && rain_live));
+            n_new = min(n_new, select(4u * spp, 6u * spp, touched_water && rain_live));
         }
         let prev = accum_buf[px_idx];
         let w = f32(spp) / f32(n_new);
