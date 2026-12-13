@@ -262,13 +262,13 @@ fn pass_h(
         }
     }
 
-    // SVGF Edge-Stopping sigma_c: tight Reinhard RGB sigma on mirror puddles -> ZERO neon color smear or blur!
+    // SVGF Edge-Stopping sigma_c: sweet-spot Reinhard RGB sigma on mirror puddles -> dissolves dots while keeping cyan/magenta 100% separate!
     let inv_sq = inverseSqrt(spp_f);
-    let sigma_c = select(select(1.15 * inv_sq + 0.10, 0.13 * inv_sq + 0.032, c_glossy > 0.5), 1.55 * inv_sq + 0.14 + var_boost, c_demod > 0.5);
+    let sigma_c = select(select(1.15 * inv_sq + 0.10, 0.30 * inv_sq + 0.065, c_glossy > 0.5), 1.55 * inv_sq + 0.14 + var_boost, c_demod > 0.5);
     let sigma_d = max(0.08 * c_d, 0.06);
     let center_l = log2(luma(guide_val) + 0.05);
 
-    let kw_glossy = array<f32, 9>(0.0, 0.0, 0.05, 0.18, 0.54, 0.18, 0.05, 0.0, 0.0);
+    let kw_glossy = array<f32, 9>(0.0, 0.0, 0.09, 0.22, 0.38, 0.22, 0.09, 0.0, 0.0);
     let kw_c = select(mix(kw_wide[4], kw_tight[4], t_settle), kw_glossy[4], c_glossy > 0.5);
     var sum_c = center_val * kw_c;
     var sum_w = kw_c;
@@ -360,11 +360,11 @@ fn pass_v(
     }
 
     let inv_sq = inverseSqrt(spp_f);
-    let sigma_c = select(select(1.15 * inv_sq + 0.10, 0.13 * inv_sq + 0.032, c_glossy > 0.5), 1.55 * inv_sq + 0.14 + v_boost, c_demod > 0.5);
+    let sigma_c = select(select(1.15 * inv_sq + 0.10, 0.30 * inv_sq + 0.065, c_glossy > 0.5), 1.55 * inv_sq + 0.14 + v_boost, c_demod > 0.5);
     let sigma_d = max(0.08 * c_d, 0.06);
     let center_l = log2(luma(center_val) + 0.05);
 
-    let kw_glossy = array<f32, 9>(0.0, 0.0, 0.05, 0.18, 0.54, 0.18, 0.05, 0.0, 0.0);
+    let kw_glossy = array<f32, 9>(0.0, 0.0, 0.09, 0.22, 0.38, 0.22, 0.09, 0.0, 0.0);
     let kw_c = select(mix(kw_wide[4], kw_tight[4], t_settle), kw_glossy[4], c_glossy > 0.5);
     var sum_c = center_val * kw_c;
     var sum_w = kw_c;

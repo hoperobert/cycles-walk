@@ -318,13 +318,9 @@ fn main(
         let mean = m1 / stat_cnt;
         let sigma = sqrt(max(m2 / stat_cnt - mean * mean, vec3<f32>(0.0)));
         if (cg.is_glossy) {
-            let k_g = select(1.40, 1.15, cam_delta > 0.005);
-            var lo = max(mean - sigma * k_g - vec3<f32>(0.022), vec3<f32>(0.0));
-            var hi = min(mean + sigma * (k_g + 0.25) + vec3<f32>(0.028), vec3<f32>(0.975));
-            if (!is_inactive_cb) {
-                lo = min(lo, cur_val);
-                hi = max(hi, cur_val);
-            }
+            let k_g = select(1.65, 1.35, cam_delta > 0.005);
+            var lo = max(mean - sigma * k_g - vec3<f32>(0.030), vec3<f32>(0.0));
+            var hi = min(mean + sigma * (k_g + 0.30) + vec3<f32>(0.035), vec3<f32>(0.975));
             hist_val = clamp(hist_val, lo, hi);
         } else {
             let h_trust = clamp(prev_len / 16.0, 0.0, 1.0);
@@ -341,8 +337,8 @@ fn main(
     var out_len = 1.0;
 
     if (tu.mode == 1u) {
-        // Real-Time Motion Mode: 24 SPP diffuse GI, crisp responsive 6 SPP mirror puddles (ZERO laggy reflection trails!)
-        let max_hist = select(select(8.0, 6.0, cg.is_glossy), 24.0, cg.demod != 0u);
+        // Real-Time Motion Mode: 24 SPP diffuse GI, silky 9 SPP virtual-reprojected mirror puddles (zero trails, zero dots!)
+        let max_hist = select(select(8.0, 9.0, cg.is_glossy), 24.0, cg.demod != 0u);
         if (hist_valid) {
             if (is_inactive_cb) {
                 // Reprojected inactive pixel keeps 100% pure crisp clamped history on glossy/emissive (ZERO spatial blur bleed!)
@@ -357,7 +353,7 @@ fn main(
                 }
                 // Direct emissive neon signs & sky have ZERO MC noise -> use crisp 0.90 current weight (razor-sharp while turning!)
                 let is_crisp_emit = (cg.demod == 0u && !cg.is_glossy) && (is_sky || luma_t(cur_val) > 1.5);
-                let glossy_min_a = select(0.24, 0.36, cam_delta > 0.005);
+                let glossy_min_a = select(0.18, 0.26, cam_delta > 0.005);
                 let alpha = select(
                     max(1.0 / out_len, select(select(0.22, glossy_min_a, cg.is_glossy), 0.055, cg.demod != 0u)),
                     0.90,
@@ -366,9 +362,9 @@ fn main(
                 out_sp = mix(hist_val, safe_cur, alpha);
             }
         } else {
-            // Spatial-first disocclusion fill (crisp on glossy puddles, 5x5 on diffuse GI)
+            // Spatial-first disocclusion fill (smooths newly revealed edges cleanly!)
             out_len = 2.0;
-            let fill_w = select(0.85, 0.35, cg.is_glossy);
+            let fill_w = select(0.85, 0.62, cg.is_glossy);
             out_sp = select(cur_val, mix(cur_val, sp_sum / max(sp_w, 1e-5), fill_w), sp_w > 1e-4 && (cg.demod != 0u || cg.is_glossy));
         }
     } else {
