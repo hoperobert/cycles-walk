@@ -4,7 +4,7 @@
 // paired with Online GPU vMF Path Guiding, World-Space GI Cache, Sobol-Burley QMC,
 // Multiscatter GGX, packed f16/u8 G-Buffer & HDR buffers, 2-pass separable denoiser, & FidelityFX CAS!
 
-import { TURBO_EXTRA_LEVELS, TurboExtraWorldController } from './scenes_turbo.js?v=19';
+import { TURBO_EXTRA_LEVELS, TurboExtraWorldController } from './scenes_turbo.js?v=20';
 
 const VIEW_NAMES = [
   'AgX (Blender 5.3)',
@@ -258,7 +258,7 @@ async function main() {
 
   // 3. Compile TURBO WGSL shaders (PathTrace + SVGF Temporal Reprojection + On-Chip SRAM Denoise + OCIO Display)
   setStatus('Compiling Turbo SVGF-RT + vMF + f16 WGSL pipelines...');
-  const SHADER_VER = 'v=19';
+  const SHADER_VER = 'v=20';
   const [ptWgsl, tmpWgsl, dnWgsl, dispWgsl, waterWgsl, cloudWgsl] = await Promise.all([
     loadText(`../shaders_turbo/pathtrace_turbo.wgsl?${SHADER_VER}`),
     loadText(`../shaders_turbo/temporal_turbo.wgsl?${SHADER_VER}`),
@@ -1466,8 +1466,8 @@ async function main() {
       lastUsedTemporal = useTempForDenoise;
     }
 
-    // 2-cascade SVGF / NRD À-Trous denoiser (matches internal 20-SPP diffuse cutoff -> ZERO cutoff pop!)
-    const useCascade2 = state.denoise && (state.inMotionMode || state.sampleCount <= 20 || weather.rain > 0.02 || weather.lightning);
+    // 2-cascade SVGF / NRD À-Trous denoiser: skip both full-screen passes once settled >20 SPP (even in RAIN LIVE -> huge FPS jump!)
+    const useCascade2 = state.denoise && (state.inMotionMode || state.sampleCount <= 20 || weather.lightningFlash > 0.01);
     dnScratch[0] = rw;
     dnScratch[1] = rh;
     dnScratch[2] = (state.sampleCount <= 1 && !useTempForDenoise) ? 2 : 1;
@@ -1519,14 +1519,15 @@ async function main() {
       const dtS = Math.min(0.05, Math.max(0.0, (nowW - (water.lastSimAt || nowW)) / 1000));
       water.lastSimAt = nowW;
       if (alive) {
-        const steps = Math.max(1, Math.min(3, Math.round(dtS * 60)));
+        // 1 crisp GPU solver step on mobile (2-3x lower compute & copy overhead!), up to 2 on desktop
+        const steps = isTouch ? 1 : Math.max(1, Math.min(2, Math.round(dtS * 60)));
         const cellX = (water.rect[2] - water.rect[0]) / WATER_RES;
         const cellZ = (water.rect[3] - water.rect[1]) / WATER_RES;
         for (let s = 0; s < steps; s++) {
           simU32[0] = WATER_RES;
           simU32[1] = s === 0 ? water.impulses.length : 0;
           simF32[2] = 0.988;   // damping per step
-          simF32[3] = 0.10;    // Courant^2 (stable <= 0.5)
+          simF32[3] = isTouch ? 0.14 : 0.11; // Courant^2 (stable <= 0.5)
           simF32[4] = cellX;
           simF32[5] = cellZ;
           if (s === 0) {
@@ -1665,7 +1666,8 @@ async function main() {
           lastScaleStepAt = performance.now();
         }
       }
-      if (isIOS && !isMoving && state.sampleCount > 4) setTimeout(() => { gpuBusy = false; }, 2);
+      // Full 60Hz Vsync on iOS during motion, fast settle & RAIN LIVE (only yield gently when already nearly converged!)
+      if (isIOS && !isMoving && !state.waterAlive && state.sampleCount >= 48) setTimeout(() => { gpuBusy = false; }, 2);
       else gpuBusy = false;
     };
     device.queue.onSubmittedWorkDone().then(release, release);

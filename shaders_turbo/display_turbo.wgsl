@@ -207,5 +207,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (abs(du.gamma - 1.0) > 1e-3) {
         srgb = pow(max(srgb, vec3<f32>(0.0)), vec3<f32>(1.0 / max(du.gamma, 0.1)));
     }
-    return vec4<f32>(srgb, 1.0);
+    // 1-LSB Interleaved Gradient Noise (IGN) triangular dithering: eliminates 8-bit dark volumetric mist & sky banding on OLED!
+    let ign = fract(52.9829189 * fract(dot(in.pos.xy, vec2<f32>(0.06711056, 0.00583715))));
+    let dither = (ign - 0.5) * (1.0 / 255.0);
+    return vec4<f32>(clamp(srgb + vec3<f32>(dither), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }
