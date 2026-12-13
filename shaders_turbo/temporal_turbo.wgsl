@@ -276,9 +276,11 @@ fn main(
     if (tu.mode == 1u && hist_valid && stat_cnt >= 2.0) {
         let mean = m1 / stat_cnt;
         let sigma = sqrt(max(m2 / stat_cnt - mean * mean, vec3<f32>(0.0)));
-        let k_clamp = select(1.50, 2.65, cg.demod != 0u);
+        // History-trusted variance clamp: preserves crisp neon puddle/highlight brightness while panning with ZERO ghosting!
+        let h_trust = clamp(prev_len / 16.0, 0.0, 1.0);
+        let k_clamp = select(select(1.75, 2.25, cg.is_glossy), mix(2.55, 3.20, h_trust), cg.demod != 0u);
         let lo = max(mean - sigma * k_clamp - vec3<f32>(0.02), vec3<f32>(0.0));
-        let hi = mean + sigma * k_clamp + vec3<f32>(0.04);
+        let hi = mean + sigma * k_clamp + vec3<f32>(0.05);
         hist_val = clamp(hist_val, lo, hi);
     }
 

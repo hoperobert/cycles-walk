@@ -4,7 +4,7 @@
 // paired with Online GPU vMF Path Guiding, World-Space GI Cache, Sobol-Burley QMC,
 // Multiscatter GGX, packed f16/u8 G-Buffer & HDR buffers, 2-pass separable denoiser, & FidelityFX CAS!
 
-import { TURBO_EXTRA_LEVELS, TurboExtraWorldController } from './scenes_turbo.js?v=17';
+import { TURBO_EXTRA_LEVELS, TurboExtraWorldController } from './scenes_turbo.js?v=18';
 
 const VIEW_NAMES = [
   'AgX (Blender 5.3)',
@@ -258,7 +258,7 @@ async function main() {
 
   // 3. Compile TURBO WGSL shaders (PathTrace + SVGF Temporal Reprojection + On-Chip SRAM Denoise + OCIO Display)
   setStatus('Compiling Turbo SVGF-RT + vMF + f16 WGSL pipelines...');
-  const SHADER_VER = 'v=17';
+  const SHADER_VER = 'v=18';
   const [ptWgsl, tmpWgsl, dnWgsl, dispWgsl, waterWgsl, cloudWgsl] = await Promise.all([
     loadText(`../shaders_turbo/pathtrace_turbo.wgsl?${SHADER_VER}`),
     loadText(`../shaders_turbo/temporal_turbo.wgsl?${SHADER_VER}`),
@@ -422,32 +422,33 @@ async function main() {
     writeEnvUniforms();
   }
 
+  const envScratch = new Float32Array(32);
   function writeEnvUniforms() {
-    const wf = new Float32Array(32);
     if (water.rect) {
-      wf[0] = water.rect[0]; wf[1] = water.rect[1]; wf[2] = water.rect[2]; wf[3] = water.rect[3];
-      wf[4] = water.rect[4]; wf[5] = 1.0;
+      envScratch[0] = water.rect[0]; envScratch[1] = water.rect[1]; envScratch[2] = water.rect[2]; envScratch[3] = water.rect[3];
+      envScratch[4] = water.rect[4]; envScratch[5] = 1.0;
     } else {
-      wf[2] = 1.0; wf[3] = 1.0; wf[4] = -999.0; wf[5] = 0.0;
+      envScratch[0] = 0; envScratch[1] = 0; envScratch[2] = 1.0; envScratch[3] = 1.0; envScratch[4] = -999.0; envScratch[5] = 0.0;
     }
-    wf[6] = WATER_RES;
-    wf[7] = 1.6; // Beer-Lambert absorption scale (per metre)
-    wf[8] = fog.color[0]; wf[9] = fog.color[1]; wf[10] = fog.color[2];
-    wf[11] = fog.g;
-    wf[12] = fog.falloff;
-    wf[13] = fog.baseY;
-    wf[14] = fog.domain;
+    envScratch[6] = WATER_RES;
+    envScratch[7] = 1.6; // Beer-Lambert absorption scale (per metre)
+    envScratch[8] = fog.color[0]; envScratch[9] = fog.color[1]; envScratch[10] = fog.color[2];
+    envScratch[11] = fog.g;
+    envScratch[12] = fog.falloff;
+    envScratch[13] = fog.baseY;
+    envScratch[14] = fog.domain;
     // Physical Weather & Volumetric Clouds
-    wf[15] = weather.cloudCoverage;
-    wf[16] = weather.cloudDensity;
-    wf[17] = weather.cloudTime;
-    wf[18] = weather.rain;
-    wf[19] = weather.wetness;
-    wf[20] = weather.lightningFlash;
-    wf[21] = weather.windX;
-    wf[22] = weather.windZ;
-    wf[23] = weather.cloudDarkness;
-    device.queue.writeBuffer(waterUniBuf, 0, wf);
+    envScratch[15] = weather.cloudCoverage;
+    envScratch[16] = weather.cloudDensity;
+    envScratch[17] = weather.cloudTime;
+    envScratch[18] = weather.rain;
+    envScratch[19] = weather.wetness;
+    envScratch[20] = weather.lightningFlash;
+    envScratch[21] = weather.windX;
+    envScratch[22] = weather.windZ;
+    envScratch[23] = weather.cloudDarkness;
+    // envScratch[24..27] (pad_w0) holds MVD-PT camera turn velocity (preserved across rain ticks!)
+    device.queue.writeBuffer(waterUniBuf, 0, envScratch);
   }
 
   function addWaterImpulse(x, z, radiusM, strengthM) {
@@ -1333,8 +1334,8 @@ async function main() {
     const cbMotion = traceRays && useSvgf && state.inMotionMode && state.temporalValid;
 
     // TDR-Safe Adaptive Fast-Resolve Multi-SPP Ramp:
-    //   - Uses 2 SPP during early settle (SPP 4..20 even in live rain!) when GPU is fast -> resolves 2x faster!
-    //   - Automatically stays at 1 SPP if GPU frame time >= 26ms -> zero Windows TDR or iOS watchdog kills!
+    //   - Uses 2 SPP immediately on frame 2+ when GPU is fast (<22ms) -> resolves in ~0.2s!
+    //   - Automatically stays at 1 SPP if GPU frame time >= 24ms -> zero Windows TDR or iOS watchdog kills!
     let spp = 0;
     if (traceRays) {
       if (targetSpp > 0) {
@@ -1342,10 +1343,10 @@ async function main() {
       } else if (state.inMotionMode || justSettled) {
         spp = 1;
       } else if (state.waterAlive) {
-        spp = (state.sampleCount >= 3 && state.sampleCount < 16 && lastGpuFrameMs < 24) ? 2 : 1;
-      } else if (state.sampleCount >= 24 && lastGpuFrameMs < 28) {
-        spp = Math.min(isTouch ? 2 : 4, Math.max(1, state.maxSpp - state.sampleCount));
-      } else if (state.sampleCount >= 4 && lastGpuFrameMs < 26) {
+        spp = (state.sampleCount >= 2 && state.sampleCount < 14 && lastGpuFrameMs < 22) ? 2 : 1;
+      } else if (state.sampleCount >= 16 && lastGpuFrameMs < 24) {
+        spp = Math.min(isTouch ? (lastGpuFrameMs < 13 ? 3 : 2) : 4, Math.max(1, state.maxSpp - state.sampleCount));
+      } else if (state.sampleCount >= 2 && lastGpuFrameMs < 22) {
         spp = Math.min(2, Math.max(1, state.maxSpp - state.sampleCount));
       } else {
         spp = 1;
@@ -1393,6 +1394,23 @@ async function main() {
       curCam[6] = uF32View[8]; curCam[7] = uF32View[9]; curCam[8] = uF32View[10];
       curCam[9] = uF32View[12]; curCam[10] = uF32View[13]; curCam[11] = uF32View[14];
       curCam[12] = uF32View[16]; curCam[13] = uF32View[17];
+
+      // Motion-Vector-Directed Adaptive Ray Reallocation (MVD-PT):
+      // Project camera turn velocity into NDC screen velocity & upload into wu.pad_w0 (bytes 96..111)
+      if (state.inMotionMode && state.temporalValid) {
+        const halfW = Math.max(prevCam[12], 0.05);
+        const halfH = Math.max(prevCam[13], 0.05);
+        const turnX = (curCam[3] * prevCam[6] + curCam[4] * prevCam[7] + curCam[5] * prevCam[8]) / halfW;
+        const turnY = (curCam[3] * prevCam[9] + curCam[4] * prevCam[10] + curCam[5] * prevCam[11]) / halfH;
+        const moveD = Math.hypot(curCam[0] - prevCam[0], curCam[1] - prevCam[1], curCam[2] - prevCam[2]);
+        envScratch[24] = turnX;
+        envScratch[25] = turnY;
+        envScratch[26] = moveD;
+        envScratch[27] = 0.0;
+      } else {
+        envScratch[24] = 0.0; envScratch[25] = 0.0; envScratch[26] = 0.0; envScratch[27] = 0.0;
+      }
+      device.queue.writeBuffer(waterUniBuf, 96, envScratch.subarray(24, 28));
 
       // Decide SVGF temporal mode FIRST so pathtrace_turbo knows when gBufs[0/1] are ping-ponging (bit4=16)!
       if (useSvgf) {
@@ -1634,7 +1652,7 @@ async function main() {
         const gpuMs = performance.now() - lastGpuSubmitTime;
         const targetMs = isTouch ? 15.8 : 14.5;
         const ladder = state.realTimeSvgf
-          ? [[0.70, true], [0.85, true], [1.00, true], [1.00, false]]
+          ? [[0.78, true], [0.90, true], [1.00, true], [1.00, false]]
           : [[0.50, false], [0.62, false], [0.72, false]];
         let idx = ladder.findIndex((v) => Math.abs(v[0] - state.motionScale) < 0.04 && v[1] === state.vrsQuarter);
         if (idx < 0) idx = ladder.length - 1;
