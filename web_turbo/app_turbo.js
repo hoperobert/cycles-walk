@@ -4,7 +4,7 @@
 // paired with Online GPU vMF Path Guiding, World-Space GI Cache, Sobol-Burley QMC,
 // Multiscatter GGX, packed f16/u8 G-Buffer & HDR buffers, 2-pass separable denoiser, & FidelityFX CAS!
 
-import { TURBO_EXTRA_LEVELS, TurboExtraWorldController } from './scenes_turbo.js?v=31';
+import { TURBO_EXTRA_LEVELS, TurboExtraWorldController } from './scenes_turbo.js?v=32';
 
 const VIEW_NAMES = [
   'AgX (Blender 5.3)',
@@ -258,7 +258,7 @@ async function main() {
 
   // 3. Compile TURBO WGSL shaders (PathTrace + SVGF Temporal Reprojection + On-Chip SRAM Denoise + OCIO Display)
   setStatus('Compiling Turbo SVGF-RT + vMF + f16 WGSL pipelines...');
-  const SHADER_VER = 'v=31';
+  const SHADER_VER = 'v=32';
   const [ptWgsl, tmpWgsl, dnWgsl, dispWgsl, waterWgsl, cloudWgsl] = await Promise.all([
     loadText(`../shaders_turbo/pathtrace_turbo.wgsl?${SHADER_VER}`),
     loadText(`../shaders_turbo/temporal_turbo.wgsl?${SHADER_VER}`),
@@ -525,7 +525,7 @@ async function main() {
     bloom: 0.045,
     maxBounces: isTouch ? 5 : 6,
     maxSpp: targetSpp > 0 ? targetSpp : (isTouch ? 80 : 192),
-    renderScale: fixedScale ?? (isTouch ? 0.60 : 0.85),
+    renderScale: fixedScale ?? (isTouch ? 0.70 : 0.85),
     adaptiveThreshold: isTouch ? 0.020 : 0.018,
     filterGlossy: 0.45,
     autoFps: true, // Auto-60fps motion governor

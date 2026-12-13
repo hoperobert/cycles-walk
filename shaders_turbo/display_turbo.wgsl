@@ -176,7 +176,9 @@ fn apply_luma_cas(hdr_c: vec3<f32>, px: i32, py: i32, strength: f32) -> vec3<f32
     let min_l = min(lc, min(min(ln, ls), min(le, lw)));
     let max_l = max(lc, max(max(ln, ls), max(le, lw)));
     let amp = sqrt(clamp(min(min_l, 1.0 - max_l) / max(max_l, 1e-4), 0.0, 1.0));
-    let w = amp * (-0.125 * clamp(strength, 0.0, 1.0));
+    // Fade CAS sharpening out on ultra-bright HDR neon tubes (>1.5) so it never exaggerates stair-step edges!
+    let cas_s = clamp(strength, 0.0, 1.0) * (1.0 - smoothstep(1.2, 4.0, lum_c));
+    let w = amp * (-0.125 * cas_s);
     let sharp_l = clamp((lc + w * (ln + ls + le + lw)) / (1.0 + 4.0 * w), min_l, max_l);
     let sharp_hdr = sharp_l / max(1.0 - sharp_l, 1e-4);
     let gain = clamp(sharp_hdr / lum_c, 0.75, 1.35);

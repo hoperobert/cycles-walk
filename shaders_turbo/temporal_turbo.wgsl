@@ -232,9 +232,11 @@ fn main(
     let ndc_y = 1.0 - ((f32(gid.y) + 0.5) / f32(tu.height)) * 2.0;
     let rd_cur = normalize(tu.cur_fwd + tu.cur_right * (ndc_x * tu.cur_half_w) + tu.cur_up * (ndc_y * tu.cur_half_h));
 
-    // Closest-Depth 3x3 Velocity Dilation + 8x Silhouette-Edge TAA (silky anti-aliased stair edges & iron balusters at 60 FPS!):
-    // Blends Halton sub-pixel coverage across thin geometric edges with strict 3x3 Reinhard RGB AABB anti-ghosting!
-    let is_geo_edge = (tu.mode == 1u) && !is_sky && !cg.is_glossy && edge_cnt >= 2.0 && (max_d_3 - min_d_3) > max(0.16 * min_d_3, 0.22);
+    // Closest-Depth 3x3 Velocity Dilation + 8x Silhouette & High-Contrast Neon-Edge TAA!
+    // Anti-aliases BOTH thin geometric edges (balusters/stairs) AND flush bright neon sign bars on dark backings at 60 FPS!
+    let depth_edge = (max_d_3 - min_d_3) > max(0.16 * min_d_3, 0.22);
+    let neon_edge = (cg.demod == 0u) && (luma_t(edge_max_r - edge_min_r) > 0.34);
+    let is_geo_edge = (tu.mode == 1u) && !is_sky && !cg.is_glossy && edge_cnt >= 2.0 && (depth_edge || neon_edge);
     if (is_geo_edge) {
         let edge_pos = tu.cur_pos + rd_cur * min_d_3;
         let erel = edge_pos - tu.prev_pos;

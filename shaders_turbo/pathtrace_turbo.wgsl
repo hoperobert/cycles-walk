@@ -957,7 +957,8 @@ fn eval_procedural_surface(mat: Material, pos: vec3<f32>, ng: vec3<f32>, bounce:
         let br_in = smoothstep(4.6, 6.2, pos.z + spray_n) * (1.0 - smoothstep(8.4, 10.0, pos.z + spray_n));
         let tun_in = smoothstep(20.4, 21.6, pos.z + spray_n * 0.5);
         let shelter = clamp(max(br_in, tun_in), 0.0, 1.0);
-        let puddle = clamp(smoothstep(0.36, 0.54, pn + gutter), 0.0, 1.0) * (1.0 - shelter);
+        // Crisp physical water-meniscus puddle border (eliminates noisy half-glossy fringe around puddle edges & yellow lines!)
+        let puddle = clamp(smoothstep(0.39, 0.50, pn + gutter), 0.0, 1.0) * (1.0 - shelter);
         if (bounce >= 1u) {
             out.base_color = mat.base_color * mix(0.84, 0.44, puddle);
             out.roughness = mix(mix(0.30, 0.40, shelter), 0.02, puddle);

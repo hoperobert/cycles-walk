@@ -241,10 +241,11 @@ fn pass_h(
                     let spike_cap = nb_hi * mix(2.0, 3.4, t_settle) + vec3<f32>(0.06);
                     center_val = min(center_val, spike_cap);
                 }
-            } else if (spp_f < 5.0) {
-                // Only tame isolated 1px low-SPP fireflies on glossy puddles (NEVER clip crisp reflected neon lines!)
+            } else if (spp_f < 48.0) {
+                // Kill isolated 1px specular firefly dots on wet sidewalks & puddle edges without touching neon lines!
+                // (A crisp reflected neon tube has >=1 bright neighbor along its length, so max(vl, vr) stays bright!)
                 let nb_hi_g = max(vl, vr);
-                center_val = min(center_val, nb_hi_g * 2.6 + vec3<f32>(0.18));
+                center_val = min(center_val, nb_hi_g * mix(2.2, 2.9, t_settle) + vec3<f32>(0.10));
             }
         }
     }
@@ -272,9 +273,9 @@ fn pass_h(
         }
     }
 
-    // SVGF Edge-Stopping sigma_c: crisp on clean sunlit walls, silky noise-free in dark alcoves at ALL SPP!
+    // SVGF Edge-Stopping sigma_c: crisp on clean sunlit walls, silky noise-free in dark alcoves & puddle borders at ALL SPP!
     let inv_sq = inverseSqrt(spp_f);
-    let sigma_c = select(select(1.15 * inv_sq + 0.10, 0.30 * inv_sq + 0.065, c_glossy > 0.5), 1.85 * inv_sq + 0.18 + var_boost, c_demod > 0.5);
+    let sigma_c = select(select(1.15 * inv_sq + 0.10, 0.32 * inv_sq + 0.095, c_glossy > 0.5), 1.85 * inv_sq + 0.18 + var_boost, c_demod > 0.5);
     let sigma_d = max(0.08 * c_d, 0.06);
     let center_l = log2(luma(guide_val) + 0.05);
 
@@ -344,10 +345,10 @@ fn pass_v(
     let kw_wide = array<f32, 9>(0.05, 0.10, 0.14, 0.18, 0.20, 0.18, 0.14, 0.10, 0.05);
     let kw_tight = array<f32, 9>(0.02, 0.05, 0.11, 0.21, 0.32, 0.21, 0.11, 0.05, 0.02);
 
-    // Vertical rank-order firefly despeckler + local variance boost (stays active in noisy dark alcoves at ALL SPP!)
+    // Vertical rank-order firefly despeckler + local variance boost (stays active in noisy dark alcoves & wet sidewalks!)
     var v_boost = 0.0;
     var noisy_dark_v = false;
-    if ((c_demod > 0.5) || (c_glossy > 0.5 && spp_f < 5.0)) {
+    if ((c_demod > 0.5) || (c_glossy > 0.5 && spp_f < 48.0)) {
         let vu = sh_v[c_slot - 1u];
         let vd = sh_v[c_slot + 1u];
         let nu_ok = abs(c_demod - sh_dm[c_slot - 1u].y) < 0.5 && abs(c_glossy - sh_dm[c_slot - 1u].w) < 0.5 && dot(c_n, sh_n[c_slot - 1u]) > 0.85 && abs(c_d - sh_dm[c_slot - 1u].x) < max(0.10 * c_d, 0.08);
@@ -374,13 +375,13 @@ fn pass_v(
                 v_boost = clamp(max(spike_v, 0.0) * 1.4, 0.0, 1.5);
                 noisy_dark_v = spike_v > 0.12;
             } else {
-                center_val = min(center_val, max(vu, vd) * 2.6 + vec3<f32>(0.18));
+                center_val = min(center_val, max(vu, vd) * mix(2.2, 2.9, t_settle) + vec3<f32>(0.10));
             }
         }
     }
 
     let inv_sq = inverseSqrt(spp_f);
-    let sigma_c = select(select(1.15 * inv_sq + 0.10, 0.30 * inv_sq + 0.065, c_glossy > 0.5), 1.85 * inv_sq + 0.18 + v_boost, c_demod > 0.5);
+    let sigma_c = select(select(1.15 * inv_sq + 0.10, 0.32 * inv_sq + 0.095, c_glossy > 0.5), 1.85 * inv_sq + 0.18 + v_boost, c_demod > 0.5);
     let sigma_d = max(0.08 * c_d, 0.06);
     let center_l = log2(luma(center_val) + 0.05);
 
