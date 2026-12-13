@@ -174,10 +174,10 @@ fn pass_h(
     // Gentler settle curve on glossy reflections (18 SPP vs 14 SPP diffuse) + tight +-4px once converged!
     let t_settle = clamp((spp_f - 1.0) / select(14.0, 18.0, c_glossy > 0.5), 0.0, 1.0);
     // Multi-scale kernel: wide +-8px ONLY on low-SPP (<12) diffuse irradiance; tight +-4px on glossy & converged motion!
-    let use_wide = c_demod > 0.5 && spp_f < 12.0;
-    let offs_w = array<i32, 9>(-8, -5, -3, -1, 0, 1, 3, 5, 8);
+    let use_wide = c_demod > 0.5 && spp_f < 10.0;
+    let offs_w = array<i32, 9>(-6, -4, -2, -1, 0, 1, 2, 4, 6);
     let offs_t = array<i32, 9>(-4, -3, -2, -1, 0, 1, 2, 3, 4);
-    let kw_wide = array<f32, 9>(0.07, 0.11, 0.14, 0.17, 0.18, 0.17, 0.14, 0.11, 0.07);
+    let kw_wide = array<f32, 9>(0.05, 0.10, 0.14, 0.18, 0.20, 0.18, 0.14, 0.10, 0.05);
     let kw_tight = array<f32, 9>(0.02, 0.05, 0.11, 0.21, 0.32, 0.21, 0.11, 0.05, 0.02);
 
     // 100% on-chip SRAM edge-preserving firefly despeckler + SVGF local-variance estimator:
@@ -313,10 +313,10 @@ fn pass_v(
     let spp_f = max(c_dm.z, 1.0);
     let c_glossy = c_dm.w;
     let t_settle = clamp((spp_f - 1.0) / select(14.0, 18.0, c_glossy > 0.5), 0.0, 1.0);
-    let use_wide = c_demod > 0.5 && spp_f < 12.0;
-    let offs_w = array<i32, 9>(-8, -5, -3, -1, 0, 1, 3, 5, 8);
+    let use_wide = c_demod > 0.5 && spp_f < 10.0;
+    let offs_w = array<i32, 9>(-6, -4, -2, -1, 0, 1, 2, 4, 6);
     let offs_t = array<i32, 9>(-4, -3, -2, -1, 0, 1, 2, 3, 4);
-    let kw_wide = array<f32, 9>(0.07, 0.11, 0.14, 0.17, 0.18, 0.17, 0.14, 0.11, 0.07);
+    let kw_wide = array<f32, 9>(0.05, 0.10, 0.14, 0.18, 0.20, 0.18, 0.14, 0.10, 0.05);
     let kw_tight = array<f32, 9>(0.02, 0.05, 0.11, 0.21, 0.32, 0.21, 0.11, 0.05, 0.02);
 
     // Vertical rank-order firefly despeckler + local variance boost (completes 2D H+V speckle elimination!)

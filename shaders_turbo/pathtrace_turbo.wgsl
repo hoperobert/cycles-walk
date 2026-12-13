@@ -911,14 +911,19 @@ fn eval_procedural_surface(mat: Material, pos: vec3<f32>, ng: vec3<f32>, bounce:
     }
 
     if (pt == 18u) {
-        // Rain-Slicked Cyberpunk Asphalt Roadway: ultra-fast 2D noise + indirect LOD (5x faster bounce >= 1!)
+        // Rain-Slicked Cyberpunk Asphalt Roadway: smooth organic skybridge rain-spray shelter (ZERO hard seam!)
         let ax = abs(pos.x);
         let pn = fast_fbm2_2d(pos.xz * vec2<f32>(0.34, 0.28) + vec2<f32>(1.9, 4.3));
         let gutter = smoothstep(3.50, 4.10, ax) * 0.48;
-        let puddle = clamp(smoothstep(0.36, 0.54, pn + gutter), 0.0, 1.0);
+        // Organic wind-blown rain-spray fade under the skybridge (z in 5.2..9.4) & tunnel (z > 20.8)
+        let spray_n = (fast_noise2(pos.xz * 0.75) - 0.5) * 0.9;
+        let br_in = smoothstep(4.6, 6.2, pos.z + spray_n) * (1.0 - smoothstep(8.4, 10.0, pos.z + spray_n));
+        let tun_in = smoothstep(20.4, 21.6, pos.z + spray_n * 0.5);
+        let shelter = clamp(max(br_in, tun_in), 0.0, 1.0);
+        let puddle = clamp(smoothstep(0.36, 0.54, pn + gutter), 0.0, 1.0) * (1.0 - shelter);
         if (bounce >= 1u) {
             out.base_color = mat.base_color * mix(0.84, 0.44, puddle);
-            out.roughness = mix(0.30, 0.02, puddle);
+            out.roughness = mix(mix(0.30, 0.40, shelter), 0.02, puddle);
             return out;
         }
         let agg1 = fast_noise2(pos.xz * 34.0);
@@ -948,8 +953,8 @@ fn eval_procedural_surface(mat: Material, pos: vec3<f32>, ng: vec3<f32>, bounce:
         }
         let bump_s = (agg2 - 0.5) * 0.09 * dist_aa * (1.0 - puddle * 0.98) - sim_g.x;
         let b2 = (agg1 - 0.5) * 0.065 * dist_aa * (1.0 - puddle * 0.98) - sim_g.y;
-        let rough_dry = clamp(0.26 + (agg2 - 0.5) * 0.12 * dist_aa + (1.0 - dist_aa) * 0.08, 0.16, 0.44);
-        out.base_color = col * mix(0.84, 0.44, puddle);
+        let rough_dry = clamp(mix(0.26, 0.38, shelter) + (agg2 - 0.5) * 0.12 * dist_aa + (1.0 - dist_aa) * 0.08, 0.16, 0.48);
+        out.base_color = col * mix(mix(0.84, 1.12, shelter), 0.44, puddle);
         out.roughness = mix(rough_dry, 0.012, puddle);
         out.normal = normalize(ng + tangent * bump_s + bitangent * b2);
         return out;
@@ -1852,10 +1857,11 @@ fn sample_direct_lighting_turbo(
             record_light_vis(vis_slot, best_i, c_best);
             Lo += c_best * uw_light_att(lights[best_i], uw_depth, uw_sigma);
         }
-        // Only spend a 2nd deterministic shadow ray when settled/still AND a genuinely competing 2nd light exists;
-        // during fast motion (with 16-24x temporal accumulation), fold best2_i into unbiased secondary RIS -> 33% fewer shadow rays!
+        // Spend a 2nd deterministic Blue-Noise QMC shadow ray whenever 2 lights genuinely compete (e.g. dual-color skybridge!)
+        // Eliminates alternating cyan/magenta flicker on roads during motion while staying cheap elsewhere!
+        let best2_thresh = select(max(0.02, best_w * 0.35), max(0.04, best_w * 0.48), fast_motion);
         if (best2_i != 0xFFFFFFFFu) {
-            if (!fast_motion && best2_w > max(0.02, best_w * 0.35)) {
+            if (best2_w > best2_thresh) {
                 let qmc_l2 = fract(qmc_l + vec2<f32>(0.5, 0.381966));
                 let c_best2 = eval_single_light(lights[best2_i], mat, surf, hit, wo, ro, true, qmc_l2, seed);
                 record_light_vis(vis_slot, best2_i, c_best2);
@@ -2097,18 +2103,18 @@ fn apply_weather_wetness(mat: Material, surf_in: SurfaceEval, hit: Hit, check_sk
         return res;
     }
 
-    // Cyberpunk Asphalt (pt == 18u): EXACT analytic skybridge/tunnel shelter -> SAVES ~245,000 BVH shadow rays/frame!
+    // Cyberpunk Asphalt (pt == 18u): smooth wind-blown rain-spray coat matching pt==18u shelter (ZERO hard seam, ZERO BVH rays!)
     if (pt == 18u) {
-        let under_shelter = (hit.pos.z > 5.15 && hit.pos.z < 9.45) || (hit.pos.z > 21.1);
-        if (under_shelter) {
-            res.surf.base_color = min(res.surf.base_color * 1.45, vec3<f32>(0.75));
-            res.surf.roughness = max(res.surf.roughness, 0.36);
-            res.surf.normal = hit.ng;
-            res.wet_coat = -1.0; // Signal main() to clear baked material coat_weight under dry shelter!
+        let spray_n = (fast_noise2(hit.pos.xz * 0.75) - 0.5) * 0.9;
+        let br_in = smoothstep(4.6, 6.2, hit.pos.z + spray_n) * (1.0 - smoothstep(8.4, 10.0, hit.pos.z + spray_n));
+        let tun_in = smoothstep(20.4, 21.6, hit.pos.z + spray_n * 0.5);
+        let wet_fac = 1.0 - clamp(max(br_in, tun_in), 0.0, 1.0);
+        if (wet_fac <= 0.02) {
+            res.wet_coat = -1.0;
             return res;
         }
         let is_pud = 1.0 - smoothstep(0.02, 0.22, res.surf.roughness);
-        res.wet_coat = mix(0.42, 0.94, is_pud) * clamp(wu.wetness, 0.0, 1.0);
+        res.wet_coat = mix(0.42, 0.94, is_pud) * wet_fac * clamp(wu.wetness, 0.0, 1.0);
         return res;
     }
 
@@ -2337,14 +2343,9 @@ fn main(
                   || (turn_y > 0.015 && uv_scr.y < dis_my)
                   || (turn_y < -0.015 && uv_scr.y > 1.0 - dis_my);
 
-    let vrs_quarter = (mode_bits & 4u) != 0u;
     let half_skip = parity != (u.frame_index & 1u);
-    let vrs_phase = (sub << 1u) | parity;
-    let quarter_skip = vrs_phase != (u.frame_index & 3u);
-    var cb_skip = half_skip;
-    if (vrs_quarter && fov_r > 0.30) {
-        cb_skip = quarter_skip;
-    }
+    // Pure warp-coherent 50% checkerboard (NO 1-in-4 sparse holes on foreground roads/floors -> ZERO blocky grid!)
+    let cb_skip = half_skip;
     if (cb_motion && !in_fovea && !in_disoccl && cb_skip) {
         let ndc_x = ((f32(gid.x) + 0.5) / f32(u.width)) * 2.0 - 1.0;
         let ndc_y = 1.0 - ((f32(gid.y) + 0.5) / f32(u.height)) * 2.0;
